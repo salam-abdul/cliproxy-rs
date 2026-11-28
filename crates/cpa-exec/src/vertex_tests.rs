@@ -555,6 +555,40 @@ async fn claude_target_eof_requires_vertex_finish_signal() {
     }
 }
 
+/// Vertex passes each scanned SSE line to the translator, control lines included; an
+/// Interactions client still gets the text and the usage.
+#[tokio::test]
+async fn interactions_client_reads_vertex_sse_lines() {
+    let req =
+        request(&serde_json::json!({"op":"stream","source":"interactions","model":"gemini-3.8-flash","payload":"{}"}));
+    let output = Output::new(&req, Format::Gemini, b"{}");
+    let body = ": keepalive\nevent: message\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"answer\"}]}}]}\n\ndata: {\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":11,\"candidatesTokenCount\":4,\"totalTokenCount\":15}}\n\n";
+    let lines: Vec<_> = body.split('\n').map(|l| Ok(Bytes::from(l.to_owned()))).collect();
+    let out: Vec<_> = g::drive(futures_util::stream::iter(lines).boxed(), RawLines(output, false))
+        .collect()
+        .await;
+    let (mut events, mut text, mut total) = (vec![], String::new(), 0);
+    for chunk in out {
+        for line in String::from_utf8(chunk.unwrap().to_vec()).unwrap().lines() {
+            if let Some(event) = line.strip_prefix("event: ") {
+                events.push(event.to_owned());
+            }
+            if let Some(data) = line.strip_prefix("data: ") {
+                let payload: Value = serde_json::from_str(data).unwrap_or_default();
+                text.push_str(payload["delta"]["text"].as_str().unwrap_or_default());
+                total = payload["interaction"]["usage"]["total_tokens"]
+                    .as_i64()
+                    .unwrap_or(total);
+            }
+        }
+    }
+    assert_eq!(
+        events.join(","),
+        "interaction.created,interaction.status_update,step.start,step.delta,step.stop,interaction.completed,done"
+    );
+    assert_eq!((text.as_str(), total), ("answer", 15));
+}
+
 fn scenario(name: &str) -> &'static Value {
     fixture()["scenarios"]
         .as_array()
