@@ -384,8 +384,22 @@ impl ToInteractions {
 
 impl GoStream for ToInteractions {
     fn line(&mut self, line: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+        // Vertex passes scanned SSE lines and AI Studio whole SSE frames, while the Gemini
+        // executor passes bare payloads.
+        let mut line = go_trim_space(line);
+        if let Some(data) = line.strip_prefix(b"data:") {
+            line = go_trim_space(data);
+        }
+        if line.is_empty()
+            || line.starts_with(b":")
+            || line.starts_with(b"event:")
+            || line.starts_with(b"id:")
+            || line.starts_with(b"retry:")
+        {
+            return Ok(vec![]);
+        }
         let mut out = vec![];
-        if go_trim_space(line) == b"[DONE]" {
+        if line == b"[DONE]" {
             if !self.completed {
                 self.stop_step(&mut out);
                 self.complete(None, &mut out);
@@ -906,5 +920,132 @@ mod tests {
             b"a\nb"
         );
         assert!(sse_payload(b" [DONE] ").is_empty());
+    }
+
+    fn stream() -> Box<dyn GoStream> {
+        gemini_to_interactions_stream(&ResponseCtx {
+            model: "gemini-3.8-flash",
+            original_request: b"",
+            translated_request: b"",
+            portable: false,
+        })
+    }
+
+    fn stream_out(lines: &[&[u8]]) -> Vec<Vec<u8>> {
+        let mut stream = stream();
+        lines.iter().flat_map(|line| stream.line(line).unwrap()).collect()
+    }
+
+    fn event_types(out: &[Vec<u8>]) -> String {
+        out.iter()
+            .map(|e| {
+                String::from_utf8_lossy(e)
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .trim_start_matches("event: ")
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn payload<'a>(out: &'a [Vec<u8>], event: &str) -> Res<'a> {
+        let event = out
+            .iter()
+            .find(|e| e.starts_with(format!("event: {event}\n").as_bytes()))
+            .unwrap();
+        let start = event.windows(6).position(|w| w == b"data: ").unwrap() + 6;
+        gj::parse(go_trim_space(&event[start..]))
+    }
+
+    /// Vertex hands the translator each scanned SSE line; the Gemini executor hands it
+    /// the bare payload. Both read the same.
+    #[test]
+    fn stream_reads_data_lines_like_bare_payloads() {
+        let body = r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":4,"totalTokenCount":15}}"#;
+        for line in [
+            body.to_owned(),
+            format!("data: {body}"),
+            format!("data:{body}"),
+            format!("  data: {body}  "),
+        ] {
+            let out = stream_out(&[line.as_bytes(), b"data: [DONE]"]);
+            assert_eq!(
+                event_types(&out),
+                "interaction.created,interaction.status_update,step.start,step.delta,step.stop,interaction.completed,done",
+                "{line}"
+            );
+            assert_eq!(payload(&out, "step.delta").get("delta.text").str(), "OK", "{line}");
+            assert_eq!(
+                payload(&out, "interaction.completed")
+                    .get("interaction.usage.total_tokens")
+                    .int(),
+                15,
+                "{line}"
+            );
+        }
+    }
+
+    /// AI Studio hands the translator each relay frame whole, as one event.
+    #[test]
+    fn stream_reads_whole_sse_frames() {
+        let ctx = ResponseCtx {
+            model: "gemini-3.8-flash",
+            original_request: b"",
+            translated_request: b"",
+            portable: false,
+        };
+        let options = crate::stream::StreamOptions {
+            whole_events: true,
+            ..Default::default()
+        };
+        let mut stream = crate::stream_with(
+            cpa_core::format::Format::Interactions,
+            cpa_core::format::Format::Gemini,
+            &ctx,
+            options,
+        )
+        .unwrap();
+        // AI Studio ends the stream without passing `[DONE]` to the translator.
+        let frame = br#"data: {"candidates":[{"content":{"parts":[{"text":"OK"}]},"finishReason":"STOP"}],"usageMetadata":{"totalTokenCount":15}}
+
+"#;
+        let out: String = stream
+            .event(frame)
+            .unwrap()
+            .iter()
+            .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+            .collect();
+        assert!(out.contains(r#""delta":{"text":"OK","type":"text"}"#), "{out}");
+        assert!(out.contains(r#""total_tokens":15"#), "{out}");
+    }
+
+    #[test]
+    fn stream_ignores_sse_control_lines() {
+        for line in [
+            "",
+            "  ",
+            "data:",
+            "data:  ",
+            ": keepalive",
+            "event: message",
+            "id: 1",
+            "retry: 1000",
+        ] {
+            assert!(stream_out(&[line.as_bytes()]).is_empty(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_prefixed_done_completes_once() {
+        let mut stream = stream();
+        let mut out = stream.line(br#"{"candidates":[{"finishReason":"STOP"}]}"#).unwrap();
+        out.extend(stream.line(b"data: [DONE]").unwrap());
+        assert_eq!(
+            event_types(&out),
+            "interaction.created,interaction.status_update,interaction.completed,done"
+        );
+        assert!(stream.line(b"[DONE]").unwrap().is_empty());
     }
 }
