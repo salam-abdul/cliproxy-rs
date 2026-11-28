@@ -384,13 +384,14 @@ impl ToInteractions {
 
 impl GoStream for ToInteractions {
     fn line(&mut self, line: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
-        // Vertex passes scanned SSE lines, while the Gemini executor passes bare payloads.
+        // Vertex passes scanned SSE lines and AI Studio whole SSE frames, while the Gemini
+        // executor passes bare payloads.
         let mut line = go_trim_space(line);
         if let Some(data) = line.strip_prefix(b"data:") {
             line = go_trim_space(data);
         }
         if line.is_empty()
-            || line[0] == b':'
+            || line.starts_with(b":")
             || line.starts_with(b"event:")
             || line.starts_with(b"id:")
             || line.starts_with(b"retry:")
@@ -984,6 +985,40 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    /// AI Studio hands the translator each relay frame whole, as one event.
+    #[test]
+    fn stream_reads_whole_sse_frames() {
+        let ctx = ResponseCtx {
+            model: "gemini-3.8-flash",
+            original_request: b"",
+            translated_request: b"",
+            portable: false,
+        };
+        let options = crate::stream::StreamOptions {
+            whole_events: true,
+            ..Default::default()
+        };
+        let mut stream = crate::stream_with(
+            cpa_core::format::Format::Interactions,
+            cpa_core::format::Format::Gemini,
+            &ctx,
+            options,
+        )
+        .unwrap();
+        // AI Studio ends the stream without passing `[DONE]` to the translator.
+        let frame = br#"data: {"candidates":[{"content":{"parts":[{"text":"OK"}]},"finishReason":"STOP"}],"usageMetadata":{"totalTokenCount":15}}
+
+"#;
+        let out: String = stream
+            .event(frame)
+            .unwrap()
+            .iter()
+            .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+            .collect();
+        assert!(out.contains(r#""delta":{"text":"OK","type":"text"}"#), "{out}");
+        assert!(out.contains(r#""total_tokens":15"#), "{out}");
     }
 
     #[test]
