@@ -714,33 +714,6 @@ pub(crate) fn apply_patch_requested(original: &[u8]) -> bool {
     State::new(cpa_core::format::Format::OpenAIResponse, &root, &root).active()
 }
 
-/// Go's TTFT tracking on the response body (`usageTTFTReadCloser`): the first read that
-/// returns bytes marks the first response byte, or with `packet_only` (Go
-/// `TrackHTTPClientRoundTripOnly`) a first non-token frame. Call
-/// `usage.round_trip_started()` before sending the request.
-pub(crate) fn track_first_byte(
-    body: futures_util::stream::BoxStream<'static, Result<bytes::Bytes, ExecError>>,
-    usage: &cpa_core::exec::UsageSink,
-    packet_only: bool,
-) -> futures_util::stream::BoxStream<'static, Result<bytes::Bytes, ExecError>> {
-    use futures_util::StreamExt;
-    if !usage.enabled() {
-        return body;
-    }
-    let (usage, mut marked) = (usage.clone(), false);
-    body.inspect(move |item| {
-        if !marked && item.as_ref().is_ok_and(|chunk| !chunk.is_empty()) {
-            marked = true;
-            if packet_only {
-                usage.token_event(false);
-            } else {
-                usage.first_byte();
-            }
-        }
-    })
-    .boxed()
-}
-
 /// Go `http.Response.Header` for an HTTP/1.1 upstream response (net/http
 /// `ReadResponse`): canonical names, every value in order, with `Transfer-Encoding`
 /// moved out; `Connection` dropped when it carries `close`; `Trailer` and

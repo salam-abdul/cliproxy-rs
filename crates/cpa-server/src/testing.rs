@@ -147,6 +147,23 @@ pub fn activity_sends(rt: &Runtime) -> Vec<serde_json::Value> {
     activity.sends().expect("activity sends are readable")
 }
 
+/// [`activity_sends`] once the table holds at least `want` rows, or what it holds after
+/// three seconds. Each read runs on a blocking thread, off the async workers.
+pub async fn activity_sends_eventually(rt: &Arc<Runtime>, want: usize) -> Vec<serde_json::Value> {
+    let mut sends = Vec::new();
+    for _ in 0..300 {
+        let rt = rt.clone();
+        sends = tokio::task::spawn_blocking(move || activity_sends(&rt))
+            .await
+            .expect("the activity read does not panic");
+        if sends.len() >= want {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    sends
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

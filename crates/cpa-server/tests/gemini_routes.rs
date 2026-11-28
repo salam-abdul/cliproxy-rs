@@ -2,7 +2,8 @@
 //! registry and executor, against a local mock upstream. Byte-level parity with Go is
 //! checked in cpa-exec (gemini_tests.rs); this proves the wiring: config credentials,
 //! alias routing, the `/v1beta` handlers writing the executor's stream bytes verbatim,
-//! and the Interactions route reaching the Interactions credential.
+//! and the Interactions route reaching the Interactions credential. A generateContent
+//! answer's activity send row is timed from the first upstream byte.
 
 use std::sync::{Arc, Mutex};
 
@@ -62,6 +63,11 @@ async fn serve(app: axum::Router) -> String {
 }
 
 async fn proxy() -> (String, Arc<Seen>) {
+    let (url, seen, _) = proxy_with_runtime().await;
+    (url, seen)
+}
+
+async fn proxy_with_runtime() -> (String, Arc<Seen>, Arc<cpa_server::Runtime>) {
     let seen = Arc::new(Seen::default());
     let up = serve(axum::Router::new().fallback(upstream).with_state(seen.clone())).await;
     let config = cpa_server::testing::config(&format!(
@@ -76,7 +82,7 @@ async fn proxy() -> (String, Arc<Seen>) {
         google: Default::default(),
     };
     let rt = Arc::new(cpa_server::testing::runtime(config, credentials, executors));
-    (serve(router(rt)).await, seen)
+    (serve(router(rt.clone())).await, seen, rt)
 }
 
 async fn post(url: &str, path: &str, body: &str) -> (u16, String, String) {
@@ -123,6 +129,26 @@ async fn generate_content_routes_alias_to_gemini_key() {
         "the client key never reaches the upstream"
     );
     assert!(body.contains(r#""model":"gemini-2.5-flash""#), "{body}");
+}
+
+/// The send row times the answer from its first upstream byte.
+#[tokio::test]
+async fn a_generate_content_send_records_the_first_upstream_byte() {
+    let (url, _, rt) = proxy_with_runtime().await;
+    let dir = std::env::temp_dir().join(format!("cpa-gemini-ttft-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    cpa_server::testing::start_activity(&rt, dir.join("activity.sqlite")).unwrap();
+    let (status, _, text) = post(&url, "/v1beta/models/flash:generateContent", HI).await;
+    assert_eq!(status, 200, "{text}");
+    let sends = cpa_server::testing::activity_sends_eventually(&rt, 1).await;
+    rt.stop_activity();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(sends.len(), 1, "{sends:?}");
+    assert_eq!(sends[0]["provider"], "gemini", "{sends:?}");
+    assert_eq!(sends[0]["ttft_kind"], "byte", "{sends:?}");
+    let ttft = sends[0]["ttft_ms"].as_i64().expect("ttft_ms is a number");
+    let latency = sends[0]["latency_ms"].as_i64().expect("latency_ms is a number");
+    assert!((0..=latency).contains(&ttft), "{sends:?}");
 }
 
 #[tokio::test]

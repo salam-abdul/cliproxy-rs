@@ -375,7 +375,7 @@ async fn post(
         .await
         .inspect_err(|e| capture_error(capture, e))?;
     capture_metadata(capture, upstream.status, &upstream.headers);
-    upstream.body = crate::kimi_http::track_first_byte(upstream.body, &req.usage, false);
+    upstream.body = crate::upstream::track_first_byte(upstream.body, &req.usage, false);
     if !(200..300).contains(&upstream.status) {
         let error = status_error(upstream).await;
         // ponytail: the error body is the MAX_ERROR_BODY prefix (proxy.rs ceiling); Go

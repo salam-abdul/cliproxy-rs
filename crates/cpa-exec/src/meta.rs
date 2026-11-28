@@ -232,7 +232,7 @@ impl MetaExecutor {
             .await
             .inspect_err(|e| capture_error(capture, e))?;
         capture_metadata(capture, upstream.status, &upstream.headers);
-        upstream.body = crate::kimi_http::track_first_byte(upstream.body, &req.usage, req.stream);
+        upstream.body = crate::upstream::track_first_byte(upstream.body, &req.usage, req.stream);
         if !(200..300).contains(&upstream.status) {
             let headers = upstream.headers.clone();
             // Go returns a failed error-body read as is, never classified by status.

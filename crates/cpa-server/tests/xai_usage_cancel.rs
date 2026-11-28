@@ -2,7 +2,8 @@
 //! usage tracker, against a loopback mock upstream. Go cancels the request context: the
 //! pending HTTP send or body read fails with `context canceled` and the executor
 //! publishes that failure (`TrackFailure`, the scanner's `PublishFailure`). An attempt
-//! that ended before the client left keeps the record it already settled.
+//! that ended before the client left keeps the record it already settled. A completed
+//! stream's activity send row is timed from the first upstream byte.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -259,6 +260,29 @@ async fn completion_then_drop_keeps_the_usage() {
     let got = records(&p.rt, 1).await;
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(outcome(&got[0]), (false, 200, String::new(), 10));
+}
+
+/// The send row times the stream from its first upstream byte.
+#[tokio::test]
+async fn a_stream_send_records_the_first_upstream_byte() {
+    let mut p = proxy(Upstream::Complete(COMPLETED_USAGE)).await;
+    let dir = std::env::temp_dir().join(format!("cpa-xai-ttft-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    cpa_server::testing::start_activity(&p.rt, dir.join("activity.sqlite")).unwrap();
+    let mut conn = request(&p.addr, true).await;
+    p.ready.recv().await.unwrap();
+    let mut out = Vec::new();
+    conn.read_to_end(&mut out).await.unwrap();
+    assert!(String::from_utf8_lossy(&out).contains("response.completed"));
+    let sends = cpa_server::testing::activity_sends_eventually(&p.rt, 1).await;
+    p.rt.stop_activity();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(sends.len(), 1, "{sends:?}");
+    assert_eq!(sends[0]["provider"], "xai", "{sends:?}");
+    assert_eq!(sends[0]["ttft_kind"], "byte", "{sends:?}");
+    let ttft = sends[0]["ttft_ms"].as_i64().expect("ttft_ms is a number");
+    let latency = sends[0]["latency_ms"].as_i64().expect("latency_ms is a number");
+    assert!((0..=latency).contains(&ttft), "{sends:?}");
 }
 
 /// A completed stream without usage still publishes nothing (no `EnsurePublished`).

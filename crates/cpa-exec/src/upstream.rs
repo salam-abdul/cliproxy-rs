@@ -103,6 +103,28 @@ pub(crate) fn body_after_response(body: ExecStream) -> ExecStream {
     body.map(|item| item.map_err(body_read_error_after_response)).boxed()
 }
 
+/// Go's TTFT tracking on the response body (`usageTTFTReadCloser`): the first read that
+/// returns bytes marks the first response byte, or with `packet_only` (Go
+/// `TrackHTTPClientRoundTripOnly`) a first non-token frame. Call
+/// `usage.round_trip_started()` before sending the request.
+pub(crate) fn track_first_byte(body: ExecStream, usage: &cpa_core::exec::UsageSink, packet_only: bool) -> ExecStream {
+    if !usage.enabled() {
+        return body;
+    }
+    let (usage, mut marked) = (usage.clone(), false);
+    body.inspect(move |item| {
+        if !marked && item.as_ref().is_ok_and(|chunk| !chunk.is_empty()) {
+            marked = true;
+            if packet_only {
+                usage.token_event(false);
+            } else {
+                usage.first_byte();
+            }
+        }
+    })
+    .boxed()
+}
+
 /// A response whose body went through Go's Claude `decodeResponseBody`. `body` is
 /// the decoded stream, or the decoder-construction error text Go reports.
 pub(crate) struct Decoded {
