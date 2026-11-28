@@ -505,7 +505,7 @@ impl DevinExecutor {
             .await
             .inspect_err(|e| capture_error(&capture, e))?;
         capture_metadata(&capture, upstream.status, &upstream.headers);
-        upstream.body = crate::kimi_http::track_first_byte(upstream.body, &req.usage, false);
+        upstream.body = crate::upstream::track_first_byte(upstream.body, &req.usage, false);
         if !(200..300).contains(&upstream.status) {
             let headers = upstream.headers.clone();
             let body = read_all(upstream.body, ERROR_BODY_LIMIT, true)

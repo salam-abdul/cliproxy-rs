@@ -282,7 +282,7 @@ impl CodexExecutor {
         wire.metadata(upstream.status, &upstream.headers);
         self.quota.observe(&view.credential.id, &model, &upstream.headers);
         // Marked here, below every reader: SSE, a whole body, `buffered` and an error body.
-        upstream.body = crate::kimi_http::track_first_byte(upstream.body, usage, false);
+        upstream.body = crate::upstream::track_first_byte(upstream.body, usage, false);
         let status = upstream.status;
         upstream.headers.remove(http::header::CONTENT_ENCODING);
         upstream.headers.remove(http::header::CONTENT_LENGTH);

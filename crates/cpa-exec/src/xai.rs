@@ -156,25 +156,6 @@ fn compact_base_url(c: &Credential) -> String {
     }
 }
 
-/// `TrackHTTPClient` on a response: the first body byte marks TTFT (the caller marked
-/// the round-trip start before sending).
-fn track_first_byte(mut upstream: wire::Upstream, usage: &cpa_core::exec::UsageSink) -> wire::Upstream {
-    if usage.enabled() {
-        let usage = usage.clone();
-        let mut marked = false;
-        upstream.body = upstream
-            .body
-            .inspect(move |chunk| {
-                if !marked && chunk.as_ref().is_ok_and(|b| !b.is_empty()) {
-                    marked = true;
-                    usage.first_byte();
-                }
-            })
-            .boxed();
-    }
-    upstream
-}
-
 /// Go's deferred `TrackFailure` (or the scanner's `PublishFailure`) when the client goes
 /// away mid-request: the canceled context fails the pending HTTP send or body read with
 /// `context canceled`, status 499. Dropping a pending future runs none of the executor's
@@ -462,7 +443,8 @@ impl XaiExecutor {
         let send = wire::send(&client, &url, headers, Bytes::from(prepared.body.clone()));
         let upstream = fail_if_canceled(&req.usage, send).await;
         capture.sent(&upstream);
-        let upstream = track_first_byte(upstream?, &req.usage);
+        let mut upstream = upstream?;
+        upstream.body = crate::upstream::track_first_byte(upstream.body, &req.usage, false);
         if !(200..300).contains(&upstream.status) {
             return Err(fail_if_canceled(&req.usage, upstream_error(upstream, &capture)).await);
         }
@@ -532,7 +514,8 @@ impl XaiExecutor {
         let send = wire::send(&client, &url, headers, Bytes::from(p.body.clone()));
         let upstream = fail_if_canceled(&req.usage, send).await;
         capture.sent(&upstream);
-        let upstream = track_first_byte(upstream?, &req.usage);
+        let mut upstream = upstream?;
+        upstream.body = crate::upstream::track_first_byte(upstream.body, &req.usage, false);
         let status = upstream.status;
         let headers = upstream.headers.clone();
         let data = fail_if_canceled(&req.usage, wire::read_all(upstream)).await;
@@ -717,7 +700,8 @@ impl XaiExecutor {
         let send = crate::proxy::send_request(&route, method, &url, headers, body.map(Bytes::from), None);
         let upstream = fail_if_canceled(&req.usage, send).await;
         capture.sent(&upstream);
-        let upstream = track_first_byte(upstream?, &req.usage);
+        let mut upstream = upstream?;
+        upstream.body = crate::upstream::track_first_byte(upstream.body, &req.usage, false);
         let status = upstream.status;
         let headers = upstream.headers.clone();
         let data = fail_if_canceled(&req.usage, wire::read_all(upstream)).await;

@@ -301,7 +301,7 @@ pub(crate) async fn send_captured(
     match sent {
         Ok(mut upstream) => {
             capture_metadata(capture, upstream.status, &upstream.headers);
-            upstream.body = crate::kimi_http::track_first_byte(upstream.body, usage, false);
+            upstream.body = crate::upstream::track_first_byte(upstream.body, usage, false);
             Ok(upstream)
         }
         Err(error) => {
