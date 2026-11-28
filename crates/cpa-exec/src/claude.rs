@@ -592,17 +592,8 @@ impl ClaudeExecutor {
                 &go_headers(&upstream.headers),
             ));
         }
-        if let Some(usage) = usage.cloned() {
-            let mut marked = false;
-            upstream.body = upstream
-                .body
-                .inspect(move |chunk| {
-                    if !marked && chunk.as_ref().is_ok_and(|c| !c.is_empty()) {
-                        marked = true;
-                        usage.first_byte();
-                    }
-                })
-                .boxed();
+        if let Some(usage) = usage {
+            upstream.body = crate::upstream::track_first_byte(upstream.body, usage, false);
         }
         // MarkResult observes the headers of every upstream answer to a Messages request
         // from a Claude credential, whatever its status or body (Go records them before
