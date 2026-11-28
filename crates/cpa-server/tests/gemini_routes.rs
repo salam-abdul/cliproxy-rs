@@ -2,7 +2,8 @@
 //! registry and executor, against a local mock upstream. Byte-level parity with Go is
 //! checked in cpa-exec (gemini_tests.rs); this proves the wiring: config credentials,
 //! alias routing, the `/v1beta` handlers writing the executor's stream bytes verbatim,
-//! and the Interactions route reaching the Interactions credential.
+//! and the Interactions route reaching the Interactions credential. A generateContent
+//! answer's activity send row is timed from the first upstream byte.
 
 use std::sync::{Arc, Mutex};
 
@@ -139,19 +140,15 @@ async fn a_generate_content_send_records_the_first_upstream_byte() {
     cpa_server::testing::start_activity(&rt, dir.join("activity.sqlite")).unwrap();
     let (status, _, text) = post(&url, "/v1beta/models/flash:generateContent", HI).await;
     assert_eq!(status, 200, "{text}");
-    let mut sends = Vec::new();
-    for _ in 0..300 {
-        sends = cpa_server::testing::activity_sends(&rt);
-        if !sends.is_empty() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    let sends = cpa_server::testing::activity_sends_eventually(&rt, 1).await;
     rt.stop_activity();
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(sends.len(), 1, "{sends:?}");
     assert_eq!(sends[0]["provider"], "gemini", "{sends:?}");
     assert_eq!(sends[0]["ttft_kind"], "byte", "{sends:?}");
+    let ttft = sends[0]["ttft_ms"].as_i64().expect("ttft_ms is a number");
+    let latency = sends[0]["latency_ms"].as_i64().expect("latency_ms is a number");
+    assert!((0..=latency).contains(&ttft), "{sends:?}");
 }
 
 #[tokio::test]

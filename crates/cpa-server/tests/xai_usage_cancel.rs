@@ -274,19 +274,15 @@ async fn a_stream_send_records_the_first_upstream_byte() {
     let mut out = Vec::new();
     conn.read_to_end(&mut out).await.unwrap();
     assert!(String::from_utf8_lossy(&out).contains("response.completed"));
-    let mut sends = Vec::new();
-    for _ in 0..300 {
-        sends = cpa_server::testing::activity_sends(&p.rt);
-        if !sends.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let sends = cpa_server::testing::activity_sends_eventually(&p.rt, 1).await;
     p.rt.stop_activity();
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(sends.len(), 1, "{sends:?}");
     assert_eq!(sends[0]["provider"], "xai", "{sends:?}");
     assert_eq!(sends[0]["ttft_kind"], "byte", "{sends:?}");
+    let ttft = sends[0]["ttft_ms"].as_i64().expect("ttft_ms is a number");
+    let latency = sends[0]["latency_ms"].as_i64().expect("latency_ms is a number");
+    assert!((0..=latency).contains(&ttft), "{sends:?}");
 }
 
 /// A completed stream without usage still publishes nothing (no `EnsurePublished`).
