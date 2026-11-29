@@ -26,6 +26,7 @@ use cpa_core::format::Format;
 use cpa_translate::{RequestCtx, ResponseCtx, StreamTranslator};
 use futures_util::StreamExt;
 
+use crate::delivery::Shape;
 use crate::gemini_payload as payload;
 use crate::gemini_stream::{self as sse, ClaudeInputTokens};
 use crate::proxy::{self, GoClients, GoHeaders, Hooks, Proxy, Upstream};
@@ -374,32 +375,24 @@ fn identifier(credential: &Credential) -> &'static str {
     }
 }
 
-/// `TranslateNonStream`: the registered transform, or the body itself when Go registers
-/// none (a Codex client of a Gemini upstream); then Go's empty-output check and Responses
-/// usage details.
+/// `TranslateNonStream`: the shape's non-stream translation, with Go's answer to an
+/// empty or failed one; then Responses usage details.
 pub(crate) fn translate_non_stream(
     req: &ExecRequest,
-    upstream: Format,
+    shape: Shape,
     translated: &[u8],
     data: &[u8],
 ) -> Result<Bytes, ExecError> {
     let response = req.response_format;
-    let mut out = match cpa_translate::pair(response, upstream) {
-        Some(pair) => (pair.non_stream)(
-            &ResponseCtx {
-                model: &req.model,
-                original_request: original_request(req),
-                translated_request: translated,
-                portable: req.portable_output,
-            },
-            data,
-        )
-        .map_err(|_| crate::upstream::apply_patch_error())?,
-        None => data.to_vec(),
+    let ctx = ResponseCtx {
+        model: &req.model,
+        original_request: original_request(req),
+        translated_request: translated,
+        portable: req.portable_output,
     };
-    if out.is_empty() {
-        return Err(crate::upstream::apply_patch_error());
-    }
+    let mut out = shape
+        .body(response, &ctx, data)
+        .map_err(|_| crate::upstream::apply_patch_error())?;
     if response == Format::OpenAIResponse {
         out = crate::openai_compat_payload::ensure_responses_usage_details(&out);
     }
@@ -493,7 +486,7 @@ impl GeminiExecutor {
         if !req.stream {
             let data = read_captured(capture, upstream, usize::MAX).await?;
             req.usage.response_body(to, &data);
-            let out = translate_non_stream(req, to, &body, &data)?;
+            let out = translate_non_stream(req, Shape::GeminiPayloads, &body, &data)?;
             return Ok(ExecResponse {
                 status: 200,
                 headers: response_headers,
@@ -571,7 +564,7 @@ impl GeminiExecutor {
         if !req.stream {
             let (response_headers, data) = read_then_check(capture, upstream).await?;
             req.usage.response_body(to, &data);
-            let out = translate_non_stream(req, to, &body, &data)?;
+            let out = translate_non_stream(req, Shape::InteractionsLines, &body, &data)?;
             return Ok(ExecResponse {
                 status: 200,
                 headers: response_headers,
@@ -657,31 +650,6 @@ impl Emit {
     }
 }
 
-/// Go's `TranslateStream` without a registered transform: the payload as one chunk.
-/// Only Gemini upstreams reach it (a Codex client); every client format that takes the
-/// native Interactions path has a registered Interactions pair. Executors that pass
-/// scanned lines as [`line_event`]s get the line back without the terminator.
-#[derive(Default)]
-struct Unregistered(cpa_translate::stream::StreamOptions);
-
-impl StreamTranslator for Unregistered {
-    fn event(&mut self, event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
-        let line = if self.0.whole_events {
-            event
-        } else {
-            event.strip_suffix(LINE_END).unwrap_or(event)
-        };
-        Ok(vec![match self.0.chunk {
-            Some(hook) => Bytes::from(hook(line)),
-            None => Bytes::copy_from_slice(line),
-        }])
-    }
-
-    fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
-        Ok(Vec::new())
-    }
-}
-
 /// Turns Go stream chunks into the bytes the client's route handler writes.
 pub(crate) struct Output {
     translator: Box<dyn StreamTranslator>,
@@ -720,7 +688,7 @@ impl Output {
             portable: req.portable_output,
         };
         let translator = cpa_translate::stream_with(client, upstream, &ctx, options)
-            .unwrap_or_else(|| Box::new(Unregistered(options)));
+            .unwrap_or_else(|| Box::new(crate::delivery::Unregistered(options)));
         Self {
             translator,
             client,

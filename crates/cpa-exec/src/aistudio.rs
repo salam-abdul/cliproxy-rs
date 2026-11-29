@@ -269,7 +269,7 @@ impl AiStudioExecutor {
             return Err(status_error(resp.status, resp.body));
         }
         req.usage.response_body(Format::Gemini, &resp.body);
-        let out = g::translate_non_stream(&req, Format::Gemini, &body, &resp.body)?;
+        let out = g::translate_non_stream(&req, crate::delivery::Shape::GeminiWholeFrames, &body, &resp.body)?;
         Ok(ExecResponse {
             status: 200,
             headers: header_map(&resp.headers),

@@ -935,7 +935,7 @@ async fn portable_request_gets_no_thinking_blocks() {
             .into_iter()
             .flat_map(|item| item.unwrap())
             .collect();
-        let buffered = translate_non_stream(&req, Format::Gemini, b"{}", BODY).unwrap();
+        let buffered = translate_non_stream(&req, crate::delivery::Shape::GeminiPayloads, b"{}", BODY).unwrap();
         for out in [streamed.as_slice(), buffered.as_ref()] {
             let out = String::from_utf8_lossy(out);
             assert!(out.contains("visible"), "portable {portable}: {out}");
