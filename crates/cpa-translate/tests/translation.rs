@@ -159,7 +159,7 @@ fn shown(result: Result<Vec<u8>, cpa_translate::Error>) -> Vec<u8> {
 /// The stream translator driven the way the upstream's executor drives it.
 fn run_stream(client: Format, upstream: Format, ctx: &ResponseCtx<'_>, sse: &[u8]) -> Vec<u8> {
     let delivery = deliver::stream(upstream, sse);
-    let mut t = stream_with(client, upstream, ctx, delivery.options).expect("registered pair");
+    let mut t = stream_with(client, upstream, ctx, Default::default()).expect("registered pair");
     let mut out = Vec::new();
     let push = |frames: Result<Vec<bytes::Bytes>, cpa_translate::Error>, out: &mut Vec<u8>| match frames {
         Ok(frames) => frames.iter().for_each(|f| out.extend_from_slice(f)),

@@ -413,3 +413,13 @@ fn a_broken_end_finalizes_and_allows_more_events() {
         [Step::Chunk(Source::Event, Bytes::from_static(b"chunk"))]
     );
 }
+
+#[test]
+fn interactions_lines_without_a_pair_pass_lines_through() {
+    assert!(cpa_translate::pair(Format::Codex, Format::Interactions).is_none());
+    let mut delivery = Shape::InteractionsLines.stream(Format::Codex, &ctx());
+    assert_eq!(
+        delivery.line(b"data: {}"),
+        [Step::Chunk(Source::Event, Bytes::from_static(b"data: {}"))]
+    );
+}

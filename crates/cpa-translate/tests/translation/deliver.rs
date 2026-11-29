@@ -5,7 +5,6 @@
 //! input the translator really sees.
 
 use cpa_core::format::Format;
-use cpa_translate::stream::StreamOptions;
 
 /// The model family a request is routed with. Only Antigravity serves both, and its
 /// translators branch on it.
@@ -65,10 +64,9 @@ fn data(event: &[u8]) -> Option<Vec<u8>> {
     (!lines.is_empty()).then(|| lines.join("\n").into_bytes())
 }
 
-/// How the stream is driven: the options, the events, and whether the executor feeds a
-/// synthetic `[DONE]` after finalizing tool input.
+/// How the stream is driven: the events, and whether the executor feeds a synthetic
+/// `[DONE]` after finalizing tool input.
 pub struct StreamDelivery {
-    pub options: StreamOptions,
     pub events: Vec<Vec<u8>>,
     pub done: bool,
     /// Whether the executor finalizes tool input when the upstream ends; the Codex
@@ -86,7 +84,6 @@ pub struct StreamDelivery {
 /// Gemini, Interactions and Antigravity upstreams run through `cpa_exec::delivery`.
 pub fn stream(upstream: Format, sse: &[u8]) -> StreamDelivery {
     let events = sse_events(sse);
-    let options = StreamOptions::default();
     let (events, done) = match upstream {
         Format::Claude | Format::Codex => (
             events
@@ -113,7 +110,6 @@ pub fn stream(upstream: Format, sse: &[u8]) -> StreamDelivery {
         }
     };
     StreamDelivery {
-        options,
         events,
         done,
         finalize: upstream != Format::Codex,

@@ -94,9 +94,8 @@ impl Fault {
     }
 }
 
-/// One result of feeding the translator. A batch of steps holds at most one fault, and
-/// it is last, except where [`End::Clean`] of [`Shape::InteractionsEvents`] says
-/// otherwise.
+/// One result of feeding the translator. A fault ends a batch of steps, except in a
+/// Devin clean end, which flushes after a `[DONE]` fault (see [`Delivery::end`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
     Chunk(Source, Bytes),
@@ -152,17 +151,16 @@ impl Shape {
     }
 
     /// A delivery for `client` with the registered translator, built with this shape's
-    /// options. Without a registered pair, Gemini-upstream shapes pass each event through
-    /// (Go's `TranslateStream` fallback) and Interactions shapes translate nothing. Devin
-    /// frames events itself for an Interactions client.
+    /// options, or without a registered pair one that passes each event through (Go's
+    /// `TranslateStream` fallback). Devin translates nothing without a pair, and frames
+    /// events itself for an Interactions client.
     pub fn stream(self, client: Format, ctx: &ResponseCtx<'_>) -> Delivery {
         if self == Shape::InteractionsEvents && client == Format::Interactions {
             return self.stream_with_translator(client, None);
         }
         let options = self.options();
         let translator = cpa_translate::stream_with(client, self.upstream(), ctx, options).or_else(|| {
-            (self.upstream() != Format::Interactions)
-                .then(|| Box::new(Unregistered(options)) as Box<dyn StreamTranslator>)
+            (self != Shape::InteractionsEvents).then(|| Box::new(Unregistered(options)) as Box<dyn StreamTranslator>)
         });
         self.stream_with_translator(client, translator)
     }
@@ -200,8 +198,8 @@ pub struct Delivery {
     translator: Option<Box<dyn StreamTranslator>>,
     /// Gemini and Vertex: a line carried a finish signal (`geminiStreamHasFinishSignal`).
     saw_finish: bool,
-    /// Interactions lines: Go's frame, kept so each frame's payload reaches the usage
-    /// reporter (emitFrame's observation).
+    /// Interactions lines: Go's frame, whose payload each blank line and the end hand to
+    /// the usage reporter (emitFrame's observation).
     frame: Vec<u8>,
 }
 
@@ -504,9 +502,9 @@ pub(crate) fn line_event(line: &[u8]) -> Vec<u8> {
 }
 
 /// Go's `TranslateStream` without a registered transform: the payload as one chunk.
-/// Only Gemini upstreams reach it (a Codex client); every client format that takes the
-/// native Interactions path has a registered Interactions pair. Executors that pass
-/// scanned lines as line events get the line back without the terminator.
+/// Every shape but Devin's uses it when no pair is registered (today a Codex client of a
+/// Gemini upstream). Executors that pass scanned lines as line events get the line back
+/// without the terminator.
 #[derive(Default)]
 pub(crate) struct Unregistered(pub(crate) StreamOptions);
 
