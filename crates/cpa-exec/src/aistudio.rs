@@ -19,10 +19,10 @@ use cpa_core::exec::{
     CaptureEvent, CaptureSink, ExecError, ExecRequest, ExecResponse, FailureScope, Operation, ResponseBody,
 };
 use cpa_core::format::Format;
-use cpa_translate::stream::StreamOptions;
 use futures_util::StreamExt;
 
-use crate::gemini::{self as g, Emit, LegacyOutput};
+use crate::delivery::{Delivery, End, Shape};
+use crate::gemini::{self as g, Emit, Output};
 use crate::gemini_payload as payload;
 use crate::wsrelay::{self, HttpRequest, Relay, StreamEvent};
 
@@ -269,7 +269,7 @@ impl AiStudioExecutor {
             return Err(status_error(resp.status, resp.body));
         }
         req.usage.response_body(Format::Gemini, &resp.body);
-        let out = g::translate_non_stream(&req, crate::delivery::Shape::GeminiWholeFrames, &body, &resp.body)?;
+        let out = g::translate_non_stream(&req, Shape::GeminiWholeFrames, &body, &resp.body)?;
         Ok(ExecResponse {
             status: 200,
             headers: header_map(&resp.headers),
@@ -325,16 +325,10 @@ impl AiStudioExecutor {
             return Err(status_error(first.status, error_body));
         }
         let headers = header_map(&first.headers);
-        let output = LegacyOutput::with_options(
-            req,
-            Format::Gemini,
-            &body,
-            StreamOptions {
-                whole_events: true,
-                chunk: Some(ensure_colon_spaced_json),
-            },
-        );
+        let delivery = Shape::GeminiWholeFrames.stream(req.response_format, &g::response_ctx(req, &body));
+        let output = Output::new(req, Format::Gemini);
         let state = Events {
+            delivery,
             output,
             pending: VecDeque::new(),
             first: Some(first),
@@ -399,7 +393,8 @@ impl AiStudioExecutor {
 
 /// The stream loop over relay events (Go's `processEvent`).
 struct Events {
-    output: LegacyOutput,
+    delivery: Delivery,
+    output: Output,
     pending: VecDeque<Result<Bytes, ExecError>>,
     first: Option<StreamEvent>,
     events: tokio::sync::mpsc::Receiver<StreamEvent>,
@@ -423,7 +418,8 @@ impl Events {
 
     /// A terminal error after the client side's pending frames.
     fn fail(&mut self, error: ExecError) {
-        self.pending.extend(self.output.flush_frames().into_iter().map(Ok));
+        let frames = self.delivery.flush();
+        self.pending.extend(self.output.flushed(frames).into_iter().map(Ok));
         self.pending.push_back(Err(error));
         self.ended = true;
     }
@@ -459,17 +455,13 @@ impl Events {
         match event.kind.as_str() {
             wsrelay::STREAM_CHUNK if !event.payload.is_empty() => {
                 self.capture.record(CaptureEvent::ResponseChunk(&event.payload));
-                for frame in split_relay_frames(&event.payload) {
-                    let filtered = crate::gemini_stream::filter_sse_usage_metadata(&frame);
-                    self.output.usage.response_line(Format::Gemini, &filtered);
-                    let translated = self.output.translate(&filtered);
-                    if self.emit(translated) {
-                        return;
-                    }
-                }
+                let steps = self.delivery.line(&event.payload);
+                let translated = self.output.apply(steps);
+                self.emit(translated);
             }
             wsrelay::STREAM_END => {
-                let end = self.output.end();
+                let steps = self.delivery.end(End::Clean);
+                let end = self.output.apply(steps);
                 self.emit(end);
                 self.ended = true;
             }
@@ -477,12 +469,9 @@ impl Events {
                 if !event.payload.is_empty() {
                     self.capture.record(CaptureEvent::ResponseChunk(&event.payload));
                 }
-                let translated = self.output.translate(&event.payload);
+                let steps = self.delivery.whole(&event.payload);
+                let translated = self.output.apply(steps);
                 if self.emit(translated) {
-                    return;
-                }
-                let end = self.output.end();
-                if self.emit(end) {
                     return;
                 }
                 self.output.usage.response_body(Format::Gemini, &event.payload);
@@ -494,7 +483,7 @@ impl Events {
 }
 
 // Go `splitRelayFrames`: translate SSE data frames separately; bare JSON stays whole.
-fn split_relay_frames(payload: &[u8]) -> Vec<Vec<u8>> {
+pub(crate) fn split_relay_frames(payload: &[u8]) -> Vec<Vec<u8>> {
     let start = payload
         .iter()
         .position(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))

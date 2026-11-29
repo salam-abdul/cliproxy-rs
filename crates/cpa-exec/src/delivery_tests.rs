@@ -263,3 +263,59 @@ fn the_joiner_joins_a_split_payload() {
         Some(Bytes::from_static(b"data: {\"b\":2}"))
     );
 }
+
+#[test]
+fn a_relay_chunk_is_split_into_frames() {
+    let script = Script::default();
+    let seen = script.seen.clone();
+    let mut delivery = Shape::GeminiWholeFrames.stream_with_translator(Format::OpenAI, Some(Box::new(script)));
+    let steps = delivery.line(b"data: {\"a\":1}\n\ndata: {\"b\":2}\n\n");
+    assert_eq!(
+        observed(&steps),
+        [
+            (Observed::Line, b"data: {\"a\":1}\n\n".to_vec()),
+            (Observed::Line, b"data: {\"b\":2}\n\n".to_vec())
+        ]
+    );
+    assert_eq!(sources(&steps), [Source::Event, Source::Event]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [b"data: {\"a\":1}\n\n".to_vec(), b"data: {\"b\":2}\n\n".to_vec()]
+    );
+}
+
+#[test]
+fn an_http_response_is_translated_unfiltered() {
+    const PAYLOAD: &[u8] =
+        br#"{"candidates":[{"content":{"parts":[{"text":"a"}]}}],"usageMetadata":{"totalTokenCount":3}}"#;
+    let script = Script::default();
+    let seen = script.seen.clone();
+    let mut delivery = Shape::GeminiWholeFrames.stream_with_translator(Format::OpenAI, Some(Box::new(script)));
+    let steps = delivery.whole(PAYLOAD);
+    assert_eq!(*seen.lock().unwrap(), [PAYLOAD.to_vec()]);
+    assert!(observed(&steps).is_empty());
+    assert_eq!(sources(&steps), [Source::Event, Source::Finalize, Source::Finish]);
+}
+
+#[test]
+fn an_ai_studio_end_finalizes_and_finishes() {
+    for end in [End::Clean, End::Broken] {
+        let mut delivery =
+            Shape::GeminiWholeFrames.stream_with_translator(Format::Claude, Some(Box::new(Script::default())));
+        assert_eq!(
+            sources(&delivery.end(end)),
+            [Source::Finalize, Source::Finish],
+            "{end:?}"
+        );
+    }
+}
+
+#[test]
+fn a_codex_client_gets_colon_spaced_passthrough() {
+    let payload = br#"{"a":1}"#;
+    let spaced = crate::aistudio::ensure_colon_spaced_json(payload);
+    assert_ne!(spaced, payload);
+    let mut delivery = Shape::GeminiWholeFrames.stream(Format::Codex, &ctx());
+    let steps = delivery.whole(payload);
+    assert_eq!(steps.first(), Some(&Step::Chunk(Source::Event, Bytes::from(spaced))));
+}

@@ -221,6 +221,15 @@ impl Delivery {
                 self.translate(&line_event(input), Source::Event, &mut steps);
             }
             Shape::AntigravityPayloads => self.antigravity_payload(input, &mut steps),
+            Shape::GeminiWholeFrames => {
+                for frame in crate::aistudio::split_relay_frames(input) {
+                    let filtered = crate::gemini_stream::filter_sse_usage_metadata(&frame);
+                    steps.push(Step::Observe(Observed::Line, Bytes::copy_from_slice(&filtered)));
+                    if self.translate(&filtered, Source::Event, &mut steps) {
+                        break;
+                    }
+                }
+            }
             shape => unimplemented!("{shape:?} line"),
         }
         steps
@@ -228,8 +237,11 @@ impl Delivery {
 
     /// [`Shape::GeminiWholeFrames`]: a whole relay HTTP response, then the clean end.
     pub fn whole(&mut self, payload: &[u8]) -> Vec<Step> {
-        let _ = payload;
-        unimplemented!("{:?} whole", self.shape)
+        let mut steps = Vec::new();
+        if !self.translate(payload, Source::Event, &mut steps) {
+            steps.extend(self.end(End::Clean));
+        }
+        steps
     }
 
     /// The end of the upstream stream.
@@ -237,6 +249,9 @@ impl Delivery {
     /// Gemini and Vertex: a clean end finalizes tool input, then sends `[DONE]` and the
     /// final flush; a Claude client whose stream carried no finish signal gets
     /// [`Fault::MissingFinish`] instead. A broken end only finalizes.
+    ///
+    /// Antigravity: as Gemini, without the finish-signal rule. AI Studio: finalization,
+    /// then the final flush.
     pub fn end(&mut self, end: End) -> Vec<Step> {
         let mut steps = Vec::new();
         match (self.shape, end) {
@@ -257,6 +272,9 @@ impl Delivery {
             }
             (Shape::AntigravityPayloads, End::Clean) => {
                 self.end_with_done(b"[DONE]", &mut steps);
+            }
+            (Shape::GeminiWholeFrames, _) => {
+                let _ = self.finalize(&mut steps) || self.finish(&mut steps);
             }
             (shape, _) => unimplemented!("{shape:?} end"),
         }

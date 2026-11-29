@@ -865,16 +865,6 @@ impl LegacyOutput {
         }
     }
 
-    /// helps.EndApplyPatchStream, then the client side's pending frames: the end of a
-    /// stream that feeds no `[DONE]`.
-    pub(crate) fn end(&mut self) -> Emit {
-        let mut emit = self.finalize();
-        if emit.stop.is_none() {
-            emit.then(self.finish());
-        }
-        emit
-    }
-
     /// One Go `TranslateStreamWithClaudeInputTokens` call, framed for the client, then
     /// helps.StopApplyPatchStream: an apply_patch failure ends the stream after the
     /// event's frames.
