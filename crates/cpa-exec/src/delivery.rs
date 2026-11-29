@@ -9,9 +9,13 @@
 //! sinks, and building the error a fault ends the stream with) stays in the executor.
 
 use bytes::Bytes;
+use cpa_common::json as gj;
+use cpa_core::config::go_trim_space;
+use cpa_core::exec::ExecStream;
 use cpa_core::format::Format;
 use cpa_translate::stream::StreamOptions;
 use cpa_translate::{ResponseCtx, StreamTranslator};
+use futures_util::StreamExt;
 
 /// One executor's way of feeding the stream translator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,8 +23,8 @@ pub enum Shape {
     /// `gemini.rs` generateContent: each scanned line's bare JSON payload, with
     /// non-terminal usage filtered.
     GeminiPayloads,
-    /// `antigravity.rs`: each payload after the Antigravity joining stage, as one whole
-    /// event.
+    /// `antigravity.rs`: each payload after [`antigravity_payloads`] joined it, as one
+    /// whole event.
     AntigravityPayloads,
     /// `vertex.rs`: every scanned line, prefixes and blank lines included.
     GeminiRawLines,
@@ -216,6 +220,7 @@ impl Delivery {
                 self.saw_finish |= crate::gemini::gemini_stream_has_finish_signal(input);
                 self.translate(&line_event(input), Source::Event, &mut steps);
             }
+            Shape::AntigravityPayloads => self.antigravity_payload(input, &mut steps),
             shape => unimplemented!("{shape:?} line"),
         }
         steps
@@ -247,6 +252,12 @@ impl Delivery {
                     self.end_with_done(b"[DONE]", &mut steps);
                 }
             }
+            (Shape::AntigravityPayloads, End::Broken) => {
+                self.finalize(&mut steps);
+            }
+            (Shape::AntigravityPayloads, End::Clean) => {
+                self.end_with_done(b"[DONE]", &mut steps);
+            }
             (shape, _) => unimplemented!("{shape:?} end"),
         }
         steps
@@ -255,6 +266,38 @@ impl Delivery {
     /// Client frames still pending, before a terminal error is written.
     pub fn flush(&mut self) -> Vec<Bytes> {
         self.translator.as_mut().map(|t| t.flush_frames()).unwrap_or_default()
+    }
+
+    /// One Antigravity payload from [`antigravity_payloads`].
+    fn antigravity_payload(&mut self, item: &[u8], steps: &mut Vec<Step>) {
+        // A payload joined from several lines; its usage is not observed (Go reads usage
+        // from each scanned line, and no part of a split payload parses alone).
+        let assembled = item.contains(&b'\n');
+        if !assembled {
+            steps.push(Step::Observe(Observed::Line, Bytes::copy_from_slice(item)));
+        }
+        let Some(payload) = crate::gemini_stream::json_payload(item) else {
+            return;
+        };
+        // Go v8.0.27 (4e4dede4): an `error` object ends the stream with its code (502
+        // outside 400 to 599) and the payload as the message.
+        let error = gj::get(payload, "error");
+        if error.exists() {
+            let code = error.get("code").int();
+            let status = u16::try_from(code)
+                .ok()
+                .filter(|c| (400..=599).contains(c))
+                .unwrap_or(502);
+            steps.push(Step::Fault(Fault::UpstreamError {
+                status,
+                payload: Bytes::copy_from_slice(payload),
+            }));
+            return;
+        }
+        if assembled {
+            steps.push(Step::Observe(Observed::ModelLine, Bytes::copy_from_slice(payload)));
+        }
+        self.translate(payload, Source::Event, steps);
     }
 
     /// One translator event; true once the stream must stop.
@@ -313,6 +356,58 @@ impl Delivery {
         }
         failed
     }
+}
+
+/// The Antigravity stream loop's line handling before a payload is used (Go v8.0.27,
+/// 4e4dede4): each scanned line with its non-terminal usage filtered, and a JSON payload
+/// split over several lines joined (each later line trimmed and without `data:`,
+/// newline-separated) until the joined text parses. A joined payload is one item with
+/// newlines in it, which a scanned line never has. Lines that end no pending payload
+/// are not validated again, so joining stays linear in the payload's size.
+#[derive(Default)]
+pub struct PayloadJoiner {
+    pending: Vec<u8>,
+}
+
+impl PayloadJoiner {
+    /// The item `line` completes, if any.
+    pub fn push(&mut self, line: &[u8]) -> Option<Bytes> {
+        let filtered = crate::gemini_stream::filter_sse_usage_metadata(line);
+        if self.pending.is_empty() {
+            return match crate::gemini_stream::json_payload(&filtered) {
+                Some(payload) if !gj::valid(payload) => {
+                    self.pending = payload.to_vec();
+                    None
+                }
+                _ => Some(Bytes::from(filtered)),
+            };
+        }
+        let mut piece = go_trim_space(&filtered);
+        if let Some(rest) = piece.strip_prefix(b"data:") {
+            piece = go_trim_space(rest);
+        }
+        if !piece.is_empty() {
+            self.pending.push(b'\n');
+            self.pending.extend_from_slice(piece);
+        }
+        // The pending text starts with `{` and its pieces are trimmed, so it can only
+        // become valid with a piece that ends in `}`.
+        (piece.ends_with(b"}") && gj::valid(&self.pending)).then(|| Bytes::from(std::mem::take(&mut self.pending)))
+    }
+}
+
+/// [`PayloadJoiner`] over a stream of scanned lines; errors pass through.
+pub fn antigravity_payloads(lines: ExecStream) -> ExecStream {
+    lines
+        .scan(PayloadJoiner::default(), |joiner, item| {
+            let out = match item {
+                Ok(line) => joiner.push(&line).map(Ok),
+                Err(error) => Some(Err(error)),
+            };
+            std::future::ready(Some(out))
+        })
+        .filter_map(std::future::ready)
+        .boxed()
 }
 
 /// The terminator executors append to a scanned line to pass it as one translator

@@ -207,3 +207,59 @@ fn a_tool_input_failure_stops_after_the_event_chunks() {
         ]
     );
 }
+
+#[test]
+fn a_joined_payload_is_observed_as_a_model_line() {
+    let mut delivery =
+        Shape::AntigravityPayloads.stream_with_translator(Format::OpenAI, Some(Box::new(Script::default())));
+    let steps = delivery.line(b"{\"a\":\n1}");
+    assert_eq!(observed(&steps), [(Observed::ModelLine, b"{\"a\":\n1}".to_vec())]);
+    assert_eq!(sources(&steps), [Source::Event]);
+}
+
+#[test]
+fn an_error_object_outside_the_http_range_is_a_502() {
+    let line = br#"data: {"error":{"code":7}}"#;
+    let mut delivery =
+        Shape::AntigravityPayloads.stream_with_translator(Format::OpenAI, Some(Box::new(Script::default())));
+    let steps = delivery.line(line);
+    assert_eq!(
+        steps,
+        [
+            Step::Observe(Observed::Line, Bytes::from_static(line)),
+            Step::Fault(Fault::UpstreamError {
+                status: 502,
+                payload: Bytes::from_static(br#"{"error":{"code":7}}"#),
+            }),
+        ]
+    );
+    let steps = delivery.line(br#"data: {"error":{"code":429}}"#);
+    assert!(
+        matches!(
+            steps.last(),
+            Some(Step::Fault(Fault::UpstreamError { status: 429, .. }))
+        ),
+        "{steps:?}"
+    );
+}
+
+#[test]
+fn antigravity_needs_no_finish_signal() {
+    let mut delivery =
+        Shape::AntigravityPayloads.stream_with_translator(Format::Claude, Some(Box::new(Script::default())));
+    delivery.line(TEXT_LINE);
+    let end = delivery.end(End::Clean);
+    assert_eq!(sources(&end), [Source::Finalize, Source::Done, Source::Finish]);
+    assert_eq!(sources(&delivery.end(End::Broken)), [Source::Finalize]);
+}
+
+#[test]
+fn the_joiner_joins_a_split_payload() {
+    let mut joiner = super::PayloadJoiner::default();
+    assert_eq!(joiner.push(b"data: {\"a\":"), None);
+    assert_eq!(joiner.push(b"1}"), Some(Bytes::from_static(b"{\"a\":\n1}")));
+    assert_eq!(
+        joiner.push(b"data: {\"b\":2}"),
+        Some(Bytes::from_static(b"data: {\"b\":2}"))
+    );
+}
