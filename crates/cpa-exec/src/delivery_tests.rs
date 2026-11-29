@@ -319,3 +319,36 @@ fn a_codex_client_gets_colon_spaced_passthrough() {
     let steps = delivery.whole(payload);
     assert_eq!(steps.first(), Some(&Step::Chunk(Source::Event, Bytes::from(spaced))));
 }
+
+#[test]
+fn each_frame_payload_is_observed_once() {
+    let script = Script::default();
+    let seen = script.seen.clone();
+    let mut delivery = Shape::InteractionsLines.stream_with_translator(Format::OpenAI, Some(Box::new(script)));
+    let mut steps = Vec::new();
+    for line in [&b"event: x"[..], b"data: {\"a\":1}", b"", b"data: {\"b\":2}"] {
+        steps.extend(delivery.line(line));
+    }
+    steps.extend(delivery.end(End::Clean));
+    assert_eq!(
+        observed(&steps),
+        [
+            (Observed::Line, b"{\"a\":1}".to_vec()),
+            (Observed::Line, b"{\"b\":2}".to_vec())
+        ]
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[1], b"data: {\"a\":1}\r\n");
+    assert_eq!(seen.last().unwrap(), b"\n");
+}
+
+#[test]
+fn a_broken_end_runs_the_full_end() {
+    let mut delivery =
+        Shape::InteractionsLines.stream_with_translator(Format::OpenAI, Some(Box::new(Script::default())));
+    delivery.line(b"data: {\"a\":1}");
+    assert_eq!(
+        sources(&delivery.end(End::Broken)),
+        [Source::Event, Source::Finalize, Source::Finish]
+    );
+}

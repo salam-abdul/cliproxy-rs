@@ -170,6 +170,7 @@ impl Shape {
             client,
             translator,
             saw_finish: false,
+            frame: Vec::new(),
         }
     }
 
@@ -195,6 +196,9 @@ pub struct Delivery {
     translator: Option<Box<dyn StreamTranslator>>,
     /// Gemini and Vertex: a line carried a finish signal (`geminiStreamHasFinishSignal`).
     saw_finish: bool,
+    /// Interactions lines: Go's frame, kept so each frame's payload reaches the usage
+    /// reporter (emitFrame's observation).
+    frame: Vec<u8>,
 }
 
 impl Delivery {
@@ -230,6 +234,17 @@ impl Delivery {
                     }
                 }
             }
+            Shape::InteractionsLines => {
+                if input.trim_ascii().is_empty() {
+                    self.report_frame(&mut steps);
+                } else {
+                    if !self.frame.is_empty() {
+                        self.frame.push(b'\n');
+                    }
+                    self.frame.extend_from_slice(input);
+                }
+                self.translate(&line_event(input), Source::Event, &mut steps);
+            }
             shape => unimplemented!("{shape:?} line"),
         }
         steps
@@ -251,7 +266,8 @@ impl Delivery {
     /// [`Fault::MissingFinish`] instead. A broken end only finalizes.
     ///
     /// Antigravity: as Gemini, without the finish-signal rule. AI Studio: finalization,
-    /// then the final flush.
+    /// then the final flush. Interactions lines, either way: the pending frame (Go's
+    /// final emitFrame), then finalization and the final flush.
     pub fn end(&mut self, end: End) -> Vec<Step> {
         let mut steps = Vec::new();
         match (self.shape, end) {
@@ -275,6 +291,12 @@ impl Delivery {
             }
             (Shape::GeminiWholeFrames, _) => {
                 let _ = self.finalize(&mut steps) || self.finish(&mut steps);
+            }
+            (Shape::InteractionsLines, _) => {
+                self.report_frame(&mut steps);
+                let _ = self.translate(b"\n", Source::Event, &mut steps)
+                    || self.finalize(&mut steps)
+                    || self.finish(&mut steps);
             }
             (shape, _) => unimplemented!("{shape:?} end"),
         }
@@ -316,6 +338,15 @@ impl Delivery {
             steps.push(Step::Observe(Observed::ModelLine, Bytes::copy_from_slice(payload)));
         }
         self.translate(payload, Source::Event, steps);
+    }
+
+    /// emitFrame's `ObserveResponseModel(payload)` and `ParseInteractionsStreamUsage`.
+    fn report_frame(&mut self, steps: &mut Vec<Step>) {
+        let payload = cpa_translate::stream::interactions_frame_payload(&self.frame);
+        self.frame.clear();
+        if !payload.is_empty() {
+            steps.push(Step::Observe(Observed::Line, Bytes::from(payload)));
+        }
     }
 
     /// One translator event; true once the stream must stop.

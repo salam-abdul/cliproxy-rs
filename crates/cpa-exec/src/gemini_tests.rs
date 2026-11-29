@@ -9,6 +9,8 @@ use cpa_core::exec::Caller;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
+use cpa_translate::StreamTranslator;
+
 use super::*;
 use crate::openai_compat_usage::{Recorder, Report};
 use crate::{gemini_payload as payload, gemini_stream as sse};

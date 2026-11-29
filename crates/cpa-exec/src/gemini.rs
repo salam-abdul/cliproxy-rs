@@ -23,7 +23,7 @@ use cpa_core::exec::{
     UpstreamRequest, UsageSink,
 };
 use cpa_core::format::Format;
-use cpa_translate::{RequestCtx, ResponseCtx, StreamTranslator};
+use cpa_translate::{RequestCtx, ResponseCtx};
 use futures_util::StreamExt;
 
 use crate::delivery::{Delivery, End, Fault, Observed, Shape, Source, Step};
@@ -576,9 +576,10 @@ impl GeminiExecutor {
             return Err(error_from(capture, upstream).await);
         }
         let response_headers = upstream.headers.clone();
-        let output = LegacyOutput::new(req, to, &body);
+        let delivery = Shape::InteractionsLines.stream(req.response_format, &response_ctx(req, &body));
+        let output = Output::new(req, to);
         let lines = captured_lines(proxy::lines(upstream.body, MAX_LINE), capture.clone());
-        let stream = interactions_lines(lines, output);
+        let stream = delivered(lines, delivery, output);
         Ok(ExecResponse {
             status: 200,
             headers: response_headers,
@@ -640,15 +641,6 @@ impl GeminiExecutor {
 pub(crate) struct Emit {
     pub(crate) out: Vec<Bytes>,
     pub(crate) stop: Option<ExecError>,
-}
-
-impl Emit {
-    /// Appends `next`; returns whether the stream stopped.
-    pub(crate) fn then(&mut self, next: Emit) -> bool {
-        self.out.extend(next.out);
-        self.stop = next.stop;
-        self.stop.is_some()
-    }
 }
 
 /// The translator context of a request whose upstream body is `translated`.
@@ -818,148 +810,6 @@ pub(crate) fn delivered(lines: ExecStream, delivery: Delivery, output: Output) -
     drive(lines, Delivered { delivery, output })
 }
 
-/// Turns Go stream chunks into the bytes the client's route handler writes, owning the
-/// translator. Streams not yet driven through [`crate::delivery`] use it.
-pub(crate) struct LegacyOutput {
-    translator: Box<dyn StreamTranslator>,
-    client: Format,
-    /// A Gemini client asked for `alt`: chunks are written bare.
-    raw: bool,
-    claude: ClaudeInputTokens,
-    /// The attempt's usage reporter; stream loops feed it what Go's reporter sees.
-    pub(crate) usage: UsageSink,
-}
-
-impl LegacyOutput {
-    pub(crate) fn new(req: &ExecRequest, upstream: Format, translated: &[u8]) -> Self {
-        Self::with_options(
-            req,
-            upstream,
-            translated,
-            cpa_translate::stream::StreamOptions::default(),
-        )
-    }
-
-    /// [`LegacyOutput::new`] for an executor that drives the translator with `options`.
-    pub(crate) fn with_options(
-        req: &ExecRequest,
-        upstream: Format,
-        translated: &[u8],
-        options: cpa_translate::stream::StreamOptions,
-    ) -> Self {
-        let client = req.response_format;
-        let ctx = ResponseCtx {
-            model: &req.model,
-            original_request: original_request(req),
-            translated_request: translated,
-            portable: req.portable_output,
-        };
-        let translator = cpa_translate::stream_with(client, upstream, &ctx, options)
-            .unwrap_or_else(|| Box::new(crate::delivery::Unregistered(options)));
-        Self {
-            translator,
-            client,
-            raw: alt(req).is_some(),
-            claude: ClaudeInputTokens::new(req.source_format, upstream, client, original_request(req).clone()),
-            usage: req.usage.clone(),
-        }
-    }
-
-    /// One Go `TranslateStreamWithClaudeInputTokens` call, framed for the client, then
-    /// helps.StopApplyPatchStream: an apply_patch failure ends the stream after the
-    /// event's frames.
-    pub(crate) fn translate(&mut self, payload: &[u8]) -> Emit {
-        let mut out = match self.translator.event(payload) {
-            Ok(out) => out,
-            Err(_) => {
-                return Emit {
-                    out: Vec::new(),
-                    stop: Some(crate::upstream::apply_patch_error()),
-                };
-            }
-        };
-        self.frame(&mut out);
-        self.post_process(&mut out);
-        self.checked(out)
-    }
-
-    /// helps.EndApplyPatchStream: the translator's tool-input finalization when the
-    /// upstream transport ends, before any synthetic `[DONE]`. Go writes these chunks
-    /// without the usage and token post-processing of translated chunks.
-    pub(crate) fn finalize(&mut self) -> Emit {
-        let mut out = self.translator.finalize_tool_input();
-        self.frame(&mut out);
-        self.checked(out)
-    }
-
-    /// End of stream: frames the client side still holds (the handler's final flush).
-    fn finish(&mut self) -> Emit {
-        let mut out = match self.translator.finish() {
-            Ok(out) => out,
-            Err(_) => {
-                return Emit {
-                    out: Vec::new(),
-                    stop: Some(crate::upstream::apply_patch_error()),
-                };
-            }
-        };
-        self.frame(&mut out);
-        self.post_process(&mut out);
-        self.checked(out)
-    }
-
-    /// `responsesSSEFramer.Flush` before a terminal error.
-    pub(crate) fn flush_frames(&mut self) -> Vec<Bytes> {
-        let mut out = self.translator.flush_frames();
-        self.frame(&mut out);
-        self.post_process(&mut out);
-        out
-    }
-
-    fn checked(&self, out: Vec<Bytes>) -> Emit {
-        Emit {
-            out,
-            stop: self
-                .translator
-                .tool_input_failed()
-                .then(crate::upstream::apply_patch_error),
-        }
-    }
-
-    /// Gemini clients: translators frame chunks as SSE `data:` events; with `alt` the Go
-    /// handler writes the chunk itself.
-    fn frame(&self, out: &mut Vec<Bytes>) {
-        if self.client == Format::Gemini {
-            for chunk in out.iter_mut() {
-                let bare = chunk
-                    .strip_prefix(b"data: ")
-                    .and_then(|c| c.strip_suffix(b"\n\n"))
-                    .map_or_else(|| chunk.clone(), Bytes::copy_from_slice);
-                *chunk = if self.raw {
-                    bare
-                } else {
-                    let mut framed = Vec::with_capacity(bare.len() + 8);
-                    framed.extend_from_slice(b"data: ");
-                    framed.extend_from_slice(&bare);
-                    framed.extend_from_slice(b"\n\n");
-                    Bytes::from(framed)
-                };
-            }
-        }
-        out.retain(|c| !c.is_empty());
-    }
-
-    /// Responses usage details and the Claude input-token estimate on translated chunks.
-    fn post_process(&mut self, out: &mut [Bytes]) {
-        if self.client == Format::OpenAIResponse {
-            for chunk in out.iter_mut() {
-                *chunk = Bytes::from(crate::openai_compat_payload::ensure_responses_usage_details(chunk));
-            }
-        }
-        self.claude.apply(out);
-    }
-}
-
 /// One scanned upstream line in, client items out; `end` runs once at EOF or before a
 /// scanner error is reported.
 pub(crate) trait LineState: Send + 'static {
@@ -1047,63 +897,6 @@ pub(crate) fn gemini_stream_has_finish_signal(line: &[u8]) -> bool {
             value.exists() && !cpa_core::config::go_trim_space(&value.bytes()).is_empty()
         }
     })
-}
-
-/// The Interactions stream loop. The translator groups the lines into SSE frames at
-/// blank lines (`stream::Framed`): Interactions clients get each frame as sent, others
-/// its translated payload. At EOF the pending frame is emitted (Go's final emitFrame),
-/// then the tool-input finalization. With usage reporting on, the loop also keeps Go's
-/// frame so each frame's payload reaches the reporter (Go's emitFrame observation).
-struct InteractionsLines {
-    output: LegacyOutput,
-    frame: Option<Vec<u8>>,
-}
-
-impl InteractionsLines {
-    /// emitFrame's `ObserveResponseModel(payload)` and `ParseInteractionsStreamUsage`.
-    fn report_frame(&mut self) {
-        if let Some(frame) = &mut self.frame {
-            let payload = cpa_translate::stream::interactions_frame_payload(frame);
-            frame.clear();
-            if !payload.is_empty() {
-                self.output.usage.response_line(Format::Interactions, &payload);
-            }
-        }
-    }
-}
-
-impl LineState for InteractionsLines {
-    fn line(&mut self, line: &[u8]) -> Emit {
-        if self.frame.is_some() {
-            if line.trim_ascii().is_empty() {
-                self.report_frame();
-            } else if let Some(frame) = &mut self.frame {
-                if !frame.is_empty() {
-                    frame.push(b'\n');
-                }
-                frame.extend_from_slice(line);
-            }
-        }
-        self.output.translate(&crate::delivery::line_event(line))
-    }
-
-    fn end(&mut self) -> Emit {
-        self.report_frame();
-        let mut emit = self.output.translate(b"\n");
-        if emit.stop.is_none() && !emit.then(self.output.finalize()) {
-            emit.then(self.output.finish());
-        }
-        emit
-    }
-
-    fn flush(&mut self) -> Vec<Bytes> {
-        self.output.flush_frames()
-    }
-}
-
-fn interactions_lines(lines: ExecStream, output: LegacyOutput) -> ExecStream {
-    let frame = output.usage.enabled().then(Vec::new);
-    drive(lines, InteractionsLines { output, frame })
 }
 
 #[cfg(test)]
