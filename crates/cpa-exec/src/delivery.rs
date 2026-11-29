@@ -153,8 +153,12 @@ impl Shape {
 
     /// A delivery for `client` with the registered translator, built with this shape's
     /// options. Without a registered pair, Gemini-upstream shapes pass each event through
-    /// (Go's `TranslateStream` fallback) and Interactions shapes translate nothing.
+    /// (Go's `TranslateStream` fallback) and Interactions shapes translate nothing. Devin
+    /// frames events itself for an Interactions client.
     pub fn stream(self, client: Format, ctx: &ResponseCtx<'_>) -> Delivery {
+        if self == Shape::InteractionsEvents && client == Format::Interactions {
+            return self.stream_with_translator(client, None);
+        }
         let options = self.options();
         let translator = cpa_translate::stream_with(client, self.upstream(), ctx, options).or_else(|| {
             (self.upstream() != Format::Interactions)
@@ -245,7 +249,15 @@ impl Delivery {
                 }
                 self.translate(&line_event(input), Source::Event, &mut steps);
             }
-            shape => unimplemented!("{shape:?} line"),
+            Shape::InteractionsEvents => {
+                if self.client == Format::Interactions {
+                    steps.push(Step::Chunk(Source::Event, sse_data(input)));
+                } else {
+                    // The shared Interactions-upstream adapter reads SSE: one event per
+                    // blank line.
+                    self.translate(&[input, b"\n\n"].concat(), Source::Event, &mut steps);
+                }
+            }
         }
         steps
     }
@@ -268,6 +280,11 @@ impl Delivery {
     /// Antigravity: as Gemini, without the finish-signal rule. AI Studio: finalization,
     /// then the final flush. Interactions lines, either way: the pending frame (Go's
     /// final emitFrame), then finalization and the final flush.
+    ///
+    /// Devin events: a clean end sends `[DONE]` and the final flush without finalizing,
+    /// and runs the flush even after a `[DONE]` fault, so its steps may hold a fault
+    /// before more chunks. An Interactions client gets `data: [DONE]` instead. A broken
+    /// end only finalizes, and the executor may still send events after it.
     pub fn end(&mut self, end: End) -> Vec<Step> {
         let mut steps = Vec::new();
         match (self.shape, end) {
@@ -298,7 +315,19 @@ impl Delivery {
                     || self.finalize(&mut steps)
                     || self.finish(&mut steps);
             }
-            (shape, _) => unimplemented!("{shape:?} end"),
+            (Shape::InteractionsEvents, End::Clean) => {
+                if self.client == Format::Interactions {
+                    steps.push(Step::Chunk(Source::Done, sse_data(b"[DONE]")));
+                } else {
+                    // Devin sends the synthetic `[DONE]` like an event, then flushes
+                    // whatever that answered.
+                    self.translate(b"[DONE]\n\n", Source::Done, &mut steps);
+                    self.finish(&mut steps);
+                }
+            }
+            (Shape::InteractionsEvents, End::Broken) => {
+                self.finalize(&mut steps);
+            }
         }
         steps
     }
@@ -457,6 +486,11 @@ pub fn antigravity_payloads(lines: ExecStream) -> ExecStream {
         })
         .filter_map(std::future::ready)
         .boxed()
+}
+
+/// `data: <payload>\n\n`.
+fn sse_data(payload: &[u8]) -> Bytes {
+    Bytes::from([&b"data: "[..], payload, b"\n\n"].concat())
 }
 
 /// The terminator executors append to a scanned line to pass it as one translator

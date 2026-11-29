@@ -650,7 +650,7 @@ async fn stream_summary_buffers_only_while_responses_are_logged() {
         let mut stream = DevinStream::new(
             "swe-2".into(),
             Format::Interactions,
-            None,
+            crate::delivery::Shape::InteractionsEvents.stream_with_translator(Format::Interactions, None),
             claude,
             reader,
             Default::default(),
@@ -878,7 +878,7 @@ async fn a_truncated_or_failed_devin_body_is_not_replayed() {
         let items: Vec<_> = DevinStream::new(
             "swe-2".into(),
             Format::Interactions,
-            None,
+            crate::delivery::Shape::InteractionsEvents.stream_with_translator(Format::Interactions, None),
             claude,
             FrameReader::new(body),
             Default::default(),

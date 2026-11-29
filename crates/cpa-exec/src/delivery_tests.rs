@@ -352,3 +352,64 @@ fn a_broken_end_runs_the_full_end() {
         [Source::Event, Source::Finalize, Source::Finish]
     );
 }
+
+#[test]
+fn an_interactions_client_gets_frames_without_the_translator() {
+    let event = br#"{"event_type":"content.delta"}"#;
+    let mut delivery = Shape::InteractionsEvents.stream(Format::Interactions, &ctx());
+    assert_eq!(
+        delivery.line(event),
+        [Step::Chunk(
+            Source::Event,
+            Bytes::from([&b"data: "[..], event, b"\n\n"].concat())
+        )]
+    );
+    assert_eq!(delivery.end(End::Broken), []);
+    assert_eq!(
+        delivery.end(End::Clean),
+        [Step::Chunk(Source::Done, Bytes::from_static(b"data: [DONE]\n\n"))]
+    );
+}
+
+#[test]
+fn a_devin_event_reaches_the_translator_as_one_sse_event() {
+    let script = Script::default();
+    let seen = script.seen.clone();
+    let mut delivery = Shape::InteractionsEvents.stream_with_translator(Format::OpenAI, Some(Box::new(script)));
+    assert_eq!(
+        delivery.line(b"{}"),
+        [Step::Chunk(Source::Event, Bytes::from_static(b"chunk"))]
+    );
+    assert_eq!(*seen.lock().unwrap(), [b"{}\n\n".to_vec()]);
+}
+
+#[test]
+fn a_clean_end_runs_finish_after_a_done_error() {
+    let script = Script {
+        fail_on: Some(b"[DONE]\n\n"),
+        ..Default::default()
+    };
+    let mut delivery = Shape::InteractionsEvents.stream_with_translator(Format::OpenAI, Some(Box::new(script)));
+    let end = delivery.end(End::Clean);
+    assert_eq!(
+        end,
+        [
+            Step::Fault(Fault::Translate(cpa_translate::Error("bad event".into()))),
+            Step::Chunk(Source::Finish, Bytes::from_static(b"finish")),
+        ]
+    );
+}
+
+#[test]
+fn a_broken_end_finalizes_and_allows_more_events() {
+    let mut delivery =
+        Shape::InteractionsEvents.stream_with_translator(Format::OpenAI, Some(Box::new(Script::default())));
+    assert_eq!(
+        delivery.end(End::Broken),
+        [Step::Chunk(Source::Finalize, Bytes::from_static(b"finalized"))]
+    );
+    assert_eq!(
+        delivery.line(b"{}"),
+        [Step::Chunk(Source::Event, Bytes::from_static(b"chunk"))]
+    );
+}
