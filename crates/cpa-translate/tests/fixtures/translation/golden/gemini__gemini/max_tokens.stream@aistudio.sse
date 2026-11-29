@@ -1,0 +1,4 @@
+data: {"candidates": [{"content": {"parts": [{"text": "Once upon"}],"role": "model"},"index": 0}],"modelVersion": "gemini-2.5-pro","responseId": "resp-fixture-1"}
+
+data: {"candidates": [{"content": {"parts": [{"text": " a"}],"role": "model"},"finishReason": "MAX_TOKENS","index": 0}],"modelVersion": "gemini-2.5-pro","responseId": "resp-fixture-1","usageMetadata": {"candidatesTokenCount": 3,"promptTokenCount": 12,"totalTokenCount": 15}}
+

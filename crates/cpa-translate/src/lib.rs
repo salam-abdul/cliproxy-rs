@@ -11,9 +11,12 @@
 //! - `non_stream` turns one buffered upstream body into one client body. The input may
 //!   be buffered SSE when the executor streamed upstream for a non-streaming client
 //!   (claude_executor_execute.go asks Claude for SSE whenever formats differ).
-//! - `stream` builds request-local state that turns framed upstream events (see
-//!   [`sse::Framer`]) into zero or more client events, then flushes on `finish`. Output
-//!   bytes are framed the way the client's Go route handler writes them ([`stream::frame`]).
+//! - `stream` builds request-local state that turns the events an executor's delivery
+//!   passes it into zero or more client events, then flushes on `finish`. What one event
+//!   is depends on the executor: a framed SSE event (see [`sse::Framer`]), a scanned SSE
+//!   line, a bare JSON payload, a whole relay frame or an event the executor built
+//!   (cpa-exec's `delivery::Shape` names each). Output bytes are framed the way the
+//!   client's Go route handler writes them ([`stream::frame`]).
 //! - [`token_count`] renders an upstream token count in the client's shape (Go's
 //!   TokenCount); `count_tokens` is the older body-based form and stays unset.
 //! - Response transforms run after the executor has reversed provider rewrites (tool

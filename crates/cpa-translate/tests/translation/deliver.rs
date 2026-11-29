@@ -1,7 +1,8 @@
-//! What each executor hands a translator. Fixtures hold the upstream's wire form (an SSE
-//! stream, a JSON body); these functions reshape them the way the executor driving that
-//! upstream does before translating, so a golden records translator output for input the
-//! translator really sees.
+//! What each executor hands a translator, for upstream formats whose executors do not
+//! yet feed it through `cpa_exec::delivery`. Fixtures hold the upstream's wire form (an
+//! SSE stream, a JSON body); these functions reshape them the way the executor driving
+//! that upstream does before translating, so a golden records translator output for
+//! input the translator really sees.
 
 use cpa_core::format::Format;
 use cpa_translate::stream::StreamOptions;
@@ -81,15 +82,11 @@ pub struct StreamDelivery {
 ///   SSE event as it arrives.
 /// - OpenAI chat (`openai_compat.rs`) and Responses (`kimi.rs`): each line, with a blank
 ///   line appended.
-/// - Interactions (`gemini.rs` `InteractionsLines`): each scanned line, blank ones
-///   included, as a `\r\n`-terminated event.
-/// - Gemini (`gemini.rs` `GeminiLines`): each line's bare JSON payload, then `[DONE]`. The
-///   executor also drops usage from chunks before the last; fixtures carry usage only there.
-/// - Antigravity (`antigravity.rs`, through `gemini_lines`): each whole payload with
-///   `whole_events`, then `[DONE]`.
+///
+/// Gemini, Interactions and Antigravity upstreams run through `cpa_exec::delivery`.
 pub fn stream(upstream: Format, sse: &[u8]) -> StreamDelivery {
     let events = sse_events(sse);
-    let mut options = StreamOptions::default();
+    let options = StreamOptions::default();
     let (events, done) = match upstream {
         Format::Claude | Format::Codex => (
             events
@@ -111,22 +108,8 @@ pub fn stream(upstream: Format, sse: &[u8]) -> StreamDelivery {
                 false,
             )
         }
-        Format::Interactions => {
-            let text = String::from_utf8_lossy(sse).replace("\r\n", "\n");
-            (text.lines().map(|l| [l.as_bytes(), b"\r\n"].concat()).collect(), false)
-        }
-        Format::Gemini | Format::Antigravity => {
-            if upstream == Format::Antigravity {
-                options.whole_events = true;
-            }
-            (
-                events
-                    .iter()
-                    .filter_map(|e| data(e))
-                    .filter(|d| d.as_slice() != b"[DONE]")
-                    .collect(),
-                true,
-            )
+        Format::Gemini | Format::Interactions | Format::Antigravity => {
+            unreachable!("{upstream:?} streams run through cpa_exec::delivery")
         }
     };
     StreamDelivery {
@@ -135,6 +118,15 @@ pub fn stream(upstream: Format, sse: &[u8]) -> StreamDelivery {
         done,
         finalize: upstream != Format::Codex,
     }
+}
+
+/// Devin's input for `sse`: the data payload of each SSE event, without `[DONE]`.
+pub fn event_payloads(sse: &[u8]) -> Vec<Vec<u8>> {
+    sse_events(sse)
+        .iter()
+        .filter_map(|e| data(e))
+        .filter(|d| d.as_slice() != b"[DONE]")
+        .collect()
 }
 
 /// The body an executor passes to the non-stream translator.

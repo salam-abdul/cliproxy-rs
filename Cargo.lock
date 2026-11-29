@@ -1004,6 +1004,7 @@ dependencies = [
  "bytes",
  "cpa-common",
  "cpa-core",
+ "cpa-exec",
  "rand 0.9.5",
  "regex",
  "serde_json",
