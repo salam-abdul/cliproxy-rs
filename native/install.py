@@ -35,9 +35,9 @@ if upgrade:
  c['managerBinary']=str(release/'cliproxy')
 else:
  for f in ['management-key','proxy-secret','client-key']:(state/f).write_text(secrets.token_hex(32));(state/f).chmod(0o600)
- subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','3650','-subj','/CN=Native Claude local CA','-keyout',str(state/'ca.key'),'-out',str(state/'ca.crt')],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+ subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','3650','-subj','/CN=Native Claude local CA','-addext','basicConstraints=critical,CA:TRUE','-addext','keyUsage=critical,keyCertSign,cRLSign','-addext','subjectKeyIdentifier=hash','-keyout',str(state/'ca.key'),'-out',str(state/'ca.crt')],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
  subprocess.run(['openssl','req','-new','-newkey','rsa:2048','-nodes','-subj','/CN=api.anthropic.com','-keyout',str(state/'leaf.key'),'-out',str(state/'leaf.csr')],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
- (state/'leaf.ext').write_text('subjectAltName=DNS:api.anthropic.com,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n')
+ (state/'leaf.ext').write_text('subjectAltName=DNS:api.anthropic.com,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature,keyEncipherment\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n')
  subprocess.run(['openssl','x509','-req','-in',str(state/'leaf.csr'),'-CA',str(state/'ca.crt'),'-CAkey',str(state/'ca.key'),'-set_serial',str(secrets.randbits(120)),'-days','365','-extfile',str(state/'leaf.ext'),'-out',str(state/'leaf.crt')],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
  for f in ['ca.key','leaf.key']:(state/f).chmod(0o600)
  manager=configs/'manager.yaml';manager.write_text('config-version: 8\nserver:\n  host: "127.0.0.1"\n  port: 20148\naccess:\n  api-keys:\n    - '+json.dumps((state/'client-key').read_text())+'\nmanagement:\n  local-dashboard: true\n  secret-key: '+json.dumps((state/'management-key').read_text())+'\n  allow-remote: false\noauth:\n  auth-dir: '+json.dumps(str(state/'auth'))+'\n  providers:\n    claude:\n      disable-claude-cloak-mode: true\nrouting:\n  session-affinity: true\n  strategy: soonest-reset\n  retry:\n    request-retry: 0\n');manager.chmod(0o600)

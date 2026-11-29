@@ -1311,7 +1311,9 @@ fn renew_certificate(c: &Config) -> anyhow::Result<bool> {
         pkey::PKey,
         x509::{
             X509,
-            extension::{ExtendedKeyUsage, KeyUsage, SubjectAlternativeName},
+            extension::{
+                AuthorityKeyIdentifier, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName, SubjectKeyIdentifier,
+            },
         },
     };
     let old = X509::from_pem(&std::fs::read(&c.cert)?)?;
@@ -1340,6 +1342,13 @@ fn renew_certificate(c: &Config) -> anyhow::Result<bool> {
         .ip("127.0.0.1")
         .build(&b.x509v3_context(Some(&ca), None))?;
     b.append_extension(&san)?;
+    // Strict verifiers, Python 3.13's default context among them, refuse a leaf without both identifiers.
+    let subject_id = SubjectKeyIdentifier::new().build(&b.x509v3_context(Some(&ca), None))?;
+    b.append_extension(&subject_id)?;
+    let authority_id = AuthorityKeyIdentifier::new()
+        .keyid(false)
+        .build(&b.x509v3_context(Some(&ca), None))?;
+    b.append_extension(&authority_id)?;
     {
         let usage = KeyUsage::new().digital_signature().key_encipherment().build()?;
         b.append_extension(&usage)?;
@@ -1556,6 +1565,64 @@ mod tests {
             ]
         );
         assert_eq!(pool.skipped, [("unusable.json".to_owned(), Skip::InvalidProxy)]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// Python 3.13 and later verify with `VERIFY_X509_STRICT`, so the leaf that renewal
+    /// re-signs must pass OpenSSL's strict checks against the CA that `native/install.py` makes.
+    #[cfg(unix)]
+    #[test]
+    fn a_renewed_leaf_passes_strict_verification_against_the_installed_ca() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("native-cert-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let openssl = |args: &str| {
+            let out = std::process::Command::new("openssl")
+                .args(args.split_whitespace())
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "openssl {args}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        // The CA and leaf as `native/install.py` makes them, with the leaf inside the renewal window.
+        openssl(concat!(
+            "req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=native-test-ca -keyout ca.key -out ca.crt ",
+            "-addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign ",
+            "-addext subjectKeyIdentifier=hash"
+        ));
+        openssl("req -new -newkey rsa:2048 -nodes -subj /CN=api.anthropic.com -keyout leaf.key -out leaf.csr");
+        std::fs::write(
+            dir.join("leaf.ext"),
+            concat!(
+                "subjectAltName=DNS:api.anthropic.com,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n",
+                "keyUsage=critical,digitalSignature,keyEncipherment\nsubjectKeyIdentifier=hash\n",
+                "authorityKeyIdentifier=keyid\n"
+            ),
+        )
+        .unwrap();
+        openssl(
+            "x509 -req -in leaf.csr -CA ca.crt -CAkey ca.key -set_serial 1 -days 1 -extfile leaf.ext -out leaf.crt",
+        );
+        for key in ["ca.key", "leaf.key"] {
+            std::fs::set_permissions(dir.join(key), std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let strict = "verify -x509_strict -purpose sslserver -CAfile ca.crt leaf.crt";
+        openssl(strict);
+        let before = std::fs::read(dir.join("leaf.crt")).unwrap();
+        let config: Config = serde_json::from_value(json!({"port":0,"database":"d","events":"e","proxySecret":"s",
+            "key":dir.join("leaf.key"),"cert":dir.join("leaf.crt")}))
+        .unwrap();
+        assert!(renew_certificate(&config).unwrap());
+        let after = std::fs::read(dir.join("leaf.crt")).unwrap();
+        assert_ne!(before, after, "renewal left the certificate unchanged");
+        let renewed = btls::x509::X509::from_pem(&after).unwrap();
+        let year = btls::asn1::Asn1Time::days_from_now(300).unwrap();
+        assert_eq!(renewed.not_after().compare(&year).unwrap(), std::cmp::Ordering::Greater);
+        assert_eq!(openssl(strict).trim(), "leaf.crt: OK");
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
