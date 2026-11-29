@@ -23,7 +23,8 @@ use cpa_core::exec::{ExecError, ExecRequest, ExecResponse, FailureScope, Operati
 use cpa_core::format::Format;
 use serde_json::{Map, Value};
 
-use crate::gemini::{self as g, Emit, LineState, Output};
+use crate::delivery::Shape;
+use crate::gemini::{self as g, Output};
 use crate::gemini_payload as payload;
 use crate::proxy::{self, GoClients, GoHeaders, Hooks, Proxy};
 use crate::vertex_auth;
@@ -321,31 +322,6 @@ fn strip_tool_call_ids(body: Vec<u8>, source: Format) -> Vec<u8> {
     gj::try_set_raw(&body, "contents", gj::join(&out_items)).unwrap_or(body)
 }
 
-/// Vertex hands every scanned line, prefixes and blank lines included, to the
-/// translator; then the tool-input finalization and `[DONE]`.
-struct RawLines(Output, bool);
-
-impl LineState for RawLines {
-    fn line(&mut self, line: &[u8]) -> Emit {
-        // Go's reporter sees each raw line (model and usage, unfiltered).
-        self.0.usage.response_line(Format::Gemini, line);
-        self.1 |= g::gemini_stream_has_finish_signal(line);
-        self.0.translate(&g::line_event(line))
-    }
-
-    fn end(&mut self) -> Emit {
-        self.0.end_with_finish_signal(self.1)
-    }
-
-    fn end_after_error(&mut self) -> Emit {
-        self.0.finalize()
-    }
-
-    fn flush(&mut self) -> Vec<Bytes> {
-        self.0.flush_frames()
-    }
-}
-
 impl VertexExecutor {
     /// Tests pass trust and resolve hooks and a fixed clock.
     pub fn with_hooks(hooks: Hooks, now: fn() -> i64) -> Self {
@@ -484,16 +460,17 @@ impl VertexExecutor {
             if imagen_wire {
                 data = imagen_response(&data, &base_model);
             }
-            let out = g::translate_non_stream(req, crate::delivery::Shape::GeminiRawLines, &body, &data)?;
+            let out = g::translate_non_stream(req, Shape::GeminiRawLines, &body, &data)?;
             return Ok(ExecResponse {
                 status: 200,
                 headers: response_headers,
                 body: ResponseBody::Buffered(out),
             });
         }
-        let output = Output::new(req, Format::Gemini, &body);
+        let delivery = Shape::GeminiRawLines.stream(req.response_format, &g::response_ctx(req, &body));
+        let output = Output::new(req, Format::Gemini);
         let lines = g::captured_lines(proxy::lines(upstream.body, g::MAX_LINE), capture.clone());
-        let stream = g::drive(lines, RawLines(output, false));
+        let stream = g::delivered(lines, delivery, output);
         Ok(ExecResponse {
             status: 200,
             headers: response_headers,

@@ -740,8 +740,10 @@ async fn pending_responses_frame_is_flushed_before_terminal_error() {
             self.0.take().into_iter().collect()
         }
     }
+    let delivery = crate::delivery::Shape::GeminiPayloads
+        .stream_with_translator(Format::OpenAIResponse, Some(Box::new(Pending(None))));
     let output = Output {
-        translator: Box::new(Pending(None)),
+        upstream: Format::Gemini,
         client: Format::OpenAIResponse,
         raw: false,
         claude: ClaudeInputTokens::new(
@@ -759,7 +761,7 @@ async fn pending_responses_frame_is_flushed_before_terminal_error() {
         Ok(Bytes::from_static(br#"data: {"never":1}"#)),
     ])
     .boxed();
-    let items: Vec<Result<Bytes, ExecError>> = gemini_lines(lines, output, Format::Gemini).collect().await;
+    let items: Vec<Result<Bytes, ExecError>> = delivered(lines, delivery, output).collect().await;
     assert_eq!(items.len(), 2, "{items:?}");
     assert_eq!(
         items[0].as_ref().unwrap(),
@@ -813,8 +815,10 @@ async fn apply_patch_hooks_follow_go_order() {
         }
     }
     let run = |hooks: Hooks| async move {
+        let delivery =
+            crate::delivery::Shape::GeminiPayloads.stream_with_translator(Format::OpenAI, Some(Box::new(hooks)));
         let output = Output {
-            translator: Box::new(hooks),
+            upstream: Format::Gemini,
             client: Format::OpenAI,
             raw: false,
             claude: ClaudeInputTokens::new(Format::OpenAI, Format::Gemini, Format::OpenAI, Bytes::new()),
@@ -826,7 +830,7 @@ async fn apply_patch_hooks_follow_go_order() {
             Ok(Bytes::from_static(br#"data: {"b":2}"#)),
         ])
         .boxed();
-        let items: Vec<Result<Bytes, ExecError>> = gemini_lines(lines, output, Format::Gemini).collect().await;
+        let items: Vec<Result<Bytes, ExecError>> = delivered(lines, delivery, output).collect().await;
         items
             .into_iter()
             .map(|i| match i {
@@ -887,14 +891,15 @@ async fn claude_target_eof_requires_gemini_finish_signal() {
     ] {
         let req =
             request(&serde_json::json!({"op":"stream","source":"claude","model":"gemini-2.5-flash","payload":"{}"}));
-        let output = Output::new(&req, Format::Gemini, b"{}");
+        let delivery = crate::delivery::Shape::GeminiPayloads.stream(req.response_format, &response_ctx(&req, b"{}"));
+        let output = Output::new(&req, Format::Gemini);
         let mut lines = vec![Ok(Bytes::from_static(
             br#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"partial"}]}}]}"#,
         ))];
         if let Some(terminal) = terminal {
             lines.push(Ok(Bytes::from(format!("data: {terminal}"))));
         }
-        let out: Vec<_> = gemini_lines(futures_util::stream::iter(lines).boxed(), output, Format::Gemini)
+        let out: Vec<_> = delivered(futures_util::stream::iter(lines).boxed(), delivery, output)
             .collect()
             .await;
         if terminal.is_none() {
@@ -927,9 +932,10 @@ async fn portable_request_gets_no_thinking_blocks() {
         let mut req =
             request(&serde_json::json!({"op":"stream","source":"claude","model":"gemini-2.5-flash","payload":"{}"}));
         req.portable_output = portable;
-        let output = Output::new(&req, Format::Gemini, b"{}");
+        let delivery = crate::delivery::Shape::GeminiPayloads.stream(req.response_format, &response_ctx(&req, b"{}"));
+        let output = Output::new(&req, Format::Gemini);
         let lines = [THOUGHT, ANSWER].map(|line| Ok(Bytes::from(format!("data: {line}"))));
-        let streamed: Vec<u8> = gemini_lines(futures_util::stream::iter(lines).boxed(), output, Format::Gemini)
+        let streamed: Vec<u8> = delivered(futures_util::stream::iter(lines).boxed(), delivery, output)
             .collect::<Vec<_>>()
             .await
             .into_iter()

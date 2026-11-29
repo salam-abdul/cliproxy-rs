@@ -36,7 +36,7 @@ use crate::antigravity_models as models;
 use crate::antigravity_replay as replay;
 use crate::antigravity_request as ag;
 use crate::devin_wire::SensitiveWords;
-use crate::gemini::{self, Output};
+use crate::gemini::{self, LegacyOutput};
 use crate::gemini_stream as sse;
 use crate::proxy::{self, GoClients, GoHeaders, Hooks, Proxy, Upstream};
 
@@ -763,7 +763,7 @@ impl AntigravityExecutor {
             whole_events: true,
             ..Default::default()
         };
-        let output = Output::with_options(&req, Format::Antigravity, &prepared.translated, options)
+        let output = LegacyOutput::with_options(&req, Format::Antigravity, &prepared.translated, options)
             .with_claude_original(req.body.clone());
         let mut body = gemini::gemini_lines(lines, output, Format::Antigravity);
         if let Some(commit) = commit {

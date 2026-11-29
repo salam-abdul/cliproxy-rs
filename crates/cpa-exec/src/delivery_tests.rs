@@ -1,7 +1,11 @@
-use cpa_core::format::Format;
-use cpa_translate::ResponseCtx;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
-use super::Shape;
+use bytes::Bytes;
+use cpa_core::format::Format;
+use cpa_translate::{ResponseCtx, StreamTranslator};
+
+use super::{End, Fault, Observed, Shape, Source, Step};
 
 const GEMINI_TEXT: &[u8] =
     include_bytes!("../../cpa-translate/tests/fixtures/translation/input/gemini/text.response.json");
@@ -42,4 +46,164 @@ fn for_upstream_lists_the_shared_shape_first() {
     for shape in Shape::for_upstream(Format::Gemini) {
         assert_eq!(shape.upstream(), Format::Gemini, "{}", shape.name());
     }
+}
+
+/// A translator that answers each event from a script (`Ok(chunk)` by default) and
+/// records the events it was given.
+#[derive(Default)]
+struct Script {
+    answers: VecDeque<Result<&'static str, &'static str>>,
+    /// An event equal to this fails.
+    fail_on: Option<&'static [u8]>,
+    seen: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl StreamTranslator for Script {
+    fn event(&mut self, event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        self.seen.lock().unwrap().push(event.to_vec());
+        if self.fail_on == Some(event) {
+            return Err(cpa_translate::Error("bad event".into()));
+        }
+        match self.answers.pop_front().unwrap_or(Ok("chunk")) {
+            Ok(chunk) => Ok(vec![Bytes::from_static(chunk.as_bytes())]),
+            Err(message) => Err(cpa_translate::Error(message.into())),
+        }
+    }
+
+    fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        Ok(vec![Bytes::from_static(b"finish")])
+    }
+
+    fn finalize_tool_input(&mut self) -> Vec<Bytes> {
+        vec![Bytes::from_static(b"finalized")]
+    }
+}
+
+fn sources(steps: &[Step]) -> Vec<Source> {
+    steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Chunk(source, _) => Some(*source),
+            _ => None,
+        })
+        .collect()
+}
+
+fn observed(steps: &[Step]) -> Vec<(Observed, Vec<u8>)> {
+    steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Observe(kind, bytes) => Some((*kind, bytes.to_vec())),
+            _ => None,
+        })
+        .collect()
+}
+
+const TEXT_LINE: &[u8] =
+    br#"data: {"candidates":[{"content":{"parts":[{"text":"a"}]}}],"usageMetadata":{"totalTokenCount":3}}"#;
+
+#[test]
+fn a_claude_client_without_a_finish_reason_ends_with_missing_finish() {
+    let mut delivery = Shape::GeminiPayloads.stream_with_translator(Format::Claude, Some(Box::new(Script::default())));
+    delivery.line(TEXT_LINE);
+    let end = delivery.end(End::Clean);
+    assert_eq!(sources(&end), [Source::Finalize]);
+    assert_eq!(end.last(), Some(&Step::Fault(Fault::MissingFinish)));
+}
+
+#[test]
+fn a_prompt_block_counts_as_a_finish_for_vertex() {
+    let mut delivery = Shape::GeminiRawLines.stream_with_translator(Format::Claude, Some(Box::new(Script::default())));
+    delivery.line(br#"data: {"promptFeedback":{"blockReason":"SAFETY"}}"#);
+    let end = delivery.end(End::Clean);
+    assert_eq!(sources(&end), [Source::Finalize, Source::Done, Source::Finish]);
+    assert!(!end.iter().any(|step| matches!(step, Step::Fault(_))), "{end:?}");
+}
+
+#[test]
+fn a_broken_end_only_finalizes() {
+    for shape in [Shape::GeminiPayloads, Shape::GeminiRawLines] {
+        let mut delivery = shape.stream_with_translator(Format::OpenAI, Some(Box::new(Script::default())));
+        delivery.line(TEXT_LINE);
+        assert_eq!(
+            delivery.end(End::Broken),
+            [Step::Chunk(Source::Finalize, Bytes::from_static(b"finalized"))]
+        );
+    }
+}
+
+#[test]
+fn a_translate_error_stops_after_the_chunks_before_it() {
+    let script = Script {
+        answers: VecDeque::from([Ok("first"), Err("broken")]),
+        ..Default::default()
+    };
+    let mut delivery = Shape::GeminiPayloads.stream_with_translator(Format::OpenAI, Some(Box::new(script)));
+    let first = delivery.line(TEXT_LINE);
+    assert_eq!(
+        first.last(),
+        Some(&Step::Chunk(Source::Event, Bytes::from_static(b"first")))
+    );
+    let second = delivery.line(TEXT_LINE);
+    assert_eq!(
+        second.last(),
+        Some(&Step::Fault(Fault::Translate(cpa_translate::Error("broken".into()))))
+    );
+}
+
+#[test]
+fn a_done_fault_skips_finish() {
+    let script = Script {
+        fail_on: Some(b"[DONE]"),
+        ..Default::default()
+    };
+    let mut delivery = Shape::GeminiPayloads.stream_with_translator(Format::OpenAI, Some(Box::new(script)));
+    let end = delivery.end(End::Clean);
+    assert_eq!(sources(&end), [Source::Finalize]);
+    assert!(matches!(end.last(), Some(Step::Fault(Fault::Translate(_)))), "{end:?}");
+}
+
+#[test]
+fn gemini_observes_the_filtered_line_and_vertex_the_raw_line() {
+    let filtered = crate::gemini_stream::filter_sse_usage_metadata(TEXT_LINE);
+    assert_ne!(filtered, TEXT_LINE);
+
+    let script = Script::default();
+    let seen = script.seen.clone();
+    let mut delivery = Shape::GeminiPayloads.stream_with_translator(Format::OpenAI, Some(Box::new(script)));
+    let steps = delivery.line(TEXT_LINE);
+    assert_eq!(observed(&steps), [(Observed::Line, filtered.clone())]);
+    assert_eq!(seen.lock().unwrap()[0], filtered.strip_prefix(b"data: ").unwrap());
+
+    let script = Script::default();
+    let seen = script.seen.clone();
+    let mut delivery = Shape::GeminiRawLines.stream_with_translator(Format::OpenAI, Some(Box::new(script)));
+    let steps = delivery.line(TEXT_LINE);
+    assert_eq!(observed(&steps), [(Observed::Line, TEXT_LINE.to_vec())]);
+    assert_eq!(seen.lock().unwrap()[0], [TEXT_LINE, b"\r\n"].concat());
+}
+
+#[test]
+fn a_tool_input_failure_stops_after_the_event_chunks() {
+    struct Failing;
+    impl StreamTranslator for Failing {
+        fn event(&mut self, _: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
+            Ok(vec![Bytes::from_static(b"failed event")])
+        }
+        fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
+            Ok(vec![])
+        }
+        fn tool_input_failed(&self) -> bool {
+            true
+        }
+    }
+    let mut delivery = Shape::GeminiRawLines.stream_with_translator(Format::OpenAI, Some(Box::new(Failing)));
+    let steps = delivery.line(TEXT_LINE);
+    assert_eq!(
+        steps[1..],
+        [
+            Step::Chunk(Source::Event, Bytes::from_static(b"failed event")),
+            Step::Fault(Fault::ApplyPatch)
+        ]
+    );
 }

@@ -22,7 +22,7 @@ use cpa_core::format::Format;
 use cpa_translate::stream::StreamOptions;
 use futures_util::StreamExt;
 
-use crate::gemini::{self as g, Emit, Output};
+use crate::gemini::{self as g, Emit, LegacyOutput};
 use crate::gemini_payload as payload;
 use crate::wsrelay::{self, HttpRequest, Relay, StreamEvent};
 
@@ -325,7 +325,7 @@ impl AiStudioExecutor {
             return Err(status_error(first.status, error_body));
         }
         let headers = header_map(&first.headers);
-        let output = Output::with_options(
+        let output = LegacyOutput::with_options(
             req,
             Format::Gemini,
             &body,
@@ -399,7 +399,7 @@ impl AiStudioExecutor {
 
 /// The stream loop over relay events (Go's `processEvent`).
 struct Events {
-    output: Output,
+    output: LegacyOutput,
     pending: VecDeque<Result<Bytes, ExecError>>,
     first: Option<StreamEvent>,
     events: tokio::sync::mpsc::Receiver<StreamEvent>,

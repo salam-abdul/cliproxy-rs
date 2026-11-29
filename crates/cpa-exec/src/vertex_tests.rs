@@ -526,14 +526,16 @@ async fn claude_target_eof_requires_vertex_finish_signal() {
     ] {
         let req =
             request(&serde_json::json!({"op":"stream","source":"claude","model":"gemini-2.5-flash","payload":"{}"}));
-        let output = Output::new(&req, Format::Gemini, b"{}");
+        let delivery =
+            crate::delivery::Shape::GeminiRawLines.stream(req.response_format, &g::response_ctx(&req, b"{}"));
+        let output = Output::new(&req, Format::Gemini);
         let mut lines = vec![Ok(Bytes::from_static(
             br#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"partial"}]}}]}"#,
         ))];
         if let Some(terminal) = terminal {
             lines.push(Ok(Bytes::from(format!("data: {terminal}"))));
         }
-        let out: Vec<_> = g::drive(futures_util::stream::iter(lines).boxed(), RawLines(output, false))
+        let out: Vec<_> = g::delivered(futures_util::stream::iter(lines).boxed(), delivery, output)
             .collect()
             .await;
         if terminal.is_none() {
@@ -561,10 +563,11 @@ async fn claude_target_eof_requires_vertex_finish_signal() {
 async fn interactions_client_reads_vertex_sse_lines() {
     let req =
         request(&serde_json::json!({"op":"stream","source":"interactions","model":"gemini-3.8-flash","payload":"{}"}));
-    let output = Output::new(&req, Format::Gemini, b"{}");
+    let delivery = crate::delivery::Shape::GeminiRawLines.stream(req.response_format, &g::response_ctx(&req, b"{}"));
+    let output = Output::new(&req, Format::Gemini);
     let body = ": keepalive\nevent: message\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"answer\"}]}}]}\n\ndata: {\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":11,\"candidatesTokenCount\":4,\"totalTokenCount\":15}}\n\n";
     let lines: Vec<_> = body.split('\n').map(|l| Ok(Bytes::from(l.to_owned()))).collect();
-    let out: Vec<_> = g::drive(futures_util::stream::iter(lines).boxed(), RawLines(output, false))
+    let out: Vec<_> = g::delivered(futures_util::stream::iter(lines).boxed(), delivery, output)
         .collect()
         .await;
     let (mut events, mut text, mut total) = (vec![], String::new(), 0);
