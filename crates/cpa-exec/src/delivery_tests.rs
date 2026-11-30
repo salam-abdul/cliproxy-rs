@@ -994,3 +994,24 @@ fn shapes_that_need_a_pair_fault_without_one() {
     let mut devin = Shape::InteractionsEvents.stream(Format::Interactions, &ctx());
     assert!(faults(&devin.line(b"{}")).is_empty());
 }
+
+/// Echoes each event; tool input fails on the event equal to `reject`.
+pub(crate) struct RejectsOn {
+    pub(crate) reject: &'static [u8],
+    pub(crate) failed: bool,
+}
+
+impl StreamTranslator for RejectsOn {
+    fn event(&mut self, event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        self.failed |= event == self.reject;
+        Ok(vec![Bytes::copy_from_slice(event)])
+    }
+
+    fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        Ok(Vec::new())
+    }
+
+    fn tool_input_failed(&self) -> bool {
+        self.failed
+    }
+}

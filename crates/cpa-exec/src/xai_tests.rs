@@ -12,6 +12,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use super::*;
+use crate::delivery::tests::RejectsOn;
 use crate::openai_compat_usage::{HttpAttempt, Logged, http_capture_problems, published};
 
 const FIXTURE: &str = include_str!("../tests/fixtures/xai_go.json");
@@ -421,27 +422,6 @@ async fn empty_error_body_starts_ttft_without_first_byte() {
     assert_eq!(error.status, 500);
     let reports = recorder.0.lock().unwrap();
     assert_eq!(crate::openai_compat_usage::ttft_problem(&reports, true, false), None);
-}
-
-/// Echoes each line; tool input fails on the line equal to `reject`.
-struct RejectsOn {
-    reject: &'static [u8],
-    failed: bool,
-}
-
-impl cpa_translate::StreamTranslator for RejectsOn {
-    fn event(&mut self, event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
-        self.failed |= event == self.reject;
-        Ok(vec![Bytes::copy_from_slice(event)])
-    }
-
-    fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
-        Ok(Vec::new())
-    }
-
-    fn tool_input_failed(&self) -> bool {
-        self.failed
-    }
 }
 
 /// Go reads the tool-input flag after each translated line, so the lines of a bridge

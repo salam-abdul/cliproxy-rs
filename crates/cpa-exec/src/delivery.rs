@@ -197,8 +197,7 @@ impl Shape {
 
     /// A delivery for `client` with the registered translator, built with this shape's
     /// options, or without a registered pair one that passes each event through (Go's
-    /// `TranslateStream` fallback; [`Identity`] for OpenAI-compatible frames,
-    /// [`PassThrough`] for xAI). Devin, Kimi, Codex, Meta and Claude need a pair: their
+    /// `TranslateStream` fallback; [`Identity`] for OpenAI-compatible frames). Devin, Kimi, Codex, Meta and Claude need a pair: their
     /// executors check for one first, and without it the stream ends with
     /// [`Fault::Translate`] instead of passing nothing. Devin frames events itself for an
     /// Interactions client.
@@ -222,7 +221,12 @@ impl Shape {
             | Shape::MetaLines
             | Shape::ClaudeEvents => Some(Box::new(NotRegistered)),
             Shape::OpenAIFrames => Some(Box::new(Identity)),
-            Shape::XaiLines => Some(Box::new(PassThrough)),
+            // Every line as one chunk, `[DONE]` included (Go's `TranslateStream` returns the
+            // line).
+            Shape::XaiLines => Some(Box::new(Unregistered(StreamOptions {
+                whole_events: true,
+                ..Default::default()
+            }))),
             _ => Some(Box::new(Unregistered(options))),
         }
     }
@@ -845,8 +849,9 @@ pub(crate) fn line_event(line: &[u8]) -> Vec<u8> {
 
 /// Go's `TranslateStream` without a registered transform: the payload as one chunk.
 /// The Gemini, Antigravity, Vertex, AI Studio and Interactions-lines shapes use it when no
-/// pair is registered (today a Codex client of a Gemini upstream). Executors that pass scanned lines as line events get the line back
-/// without the terminator.
+/// pair is registered (today a Codex client of a Gemini upstream), and xAI with whole
+/// events. Executors that pass scanned lines as line events get the line back without the
+/// terminator.
 #[derive(Default)]
 pub(crate) struct Unregistered(pub(crate) StreamOptions);
 
@@ -905,18 +910,4 @@ impl StreamTranslator for Identity {
 
 #[cfg(test)]
 #[path = "delivery_tests.rs"]
-mod tests;
-
-/// xAI without a registered pair: every event as one chunk, `[DONE]` included (Go's
-/// `TranslateStream` returns the line).
-pub(crate) struct PassThrough;
-
-impl StreamTranslator for PassThrough {
-    fn event(&mut self, event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
-        Ok(vec![Bytes::copy_from_slice(event)])
-    }
-
-    fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
-        Ok(Vec::new())
-    }
-}
+pub(crate) mod tests;

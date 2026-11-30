@@ -658,7 +658,7 @@ impl AntigravityExecutor {
             )
             .await;
         req.usage.response_body(Format::Antigravity, &data);
-        let out = gemini::translate_non_stream(&req, Shape::AntigravityPayloads, &prepared.translated, &data)?;
+        let out = gemini::translate_non_stream(&req, Format::Antigravity, &prepared.translated, &data)?;
         Ok(ExecResponse {
             status: 200,
             headers,
@@ -706,7 +706,7 @@ impl AntigravityExecutor {
             .resolve_grounding(credential, cfg, req.source_format, &req, &prepared.translated, merged)
             .await;
         req.usage.response_body(Format::Antigravity, &merged);
-        let out = gemini::translate_non_stream(&req, Shape::AntigravityPayloads, &prepared.translated, &merged)?;
+        let out = gemini::translate_non_stream(&req, Format::Antigravity, &prepared.translated, &merged)?;
         Ok(ExecResponse {
             status: 200,
             headers,
