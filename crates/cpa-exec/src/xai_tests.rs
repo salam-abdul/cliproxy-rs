@@ -422,3 +422,91 @@ async fn empty_error_body_starts_ttft_without_first_byte() {
     let reports = recorder.0.lock().unwrap();
     assert_eq!(crate::openai_compat_usage::ttft_problem(&reports, true, false), None);
 }
+
+/// Echoes each line; tool input fails on the line equal to `reject`.
+struct RejectsOn {
+    reject: &'static [u8],
+    failed: bool,
+}
+
+impl cpa_translate::StreamTranslator for RejectsOn {
+    fn event(&mut self, event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        self.failed |= event == self.reject;
+        Ok(vec![Bytes::copy_from_slice(event)])
+    }
+
+    fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        Ok(Vec::new())
+    }
+
+    fn tool_input_failed(&self) -> bool {
+        self.failed
+    }
+}
+
+/// Go reads the tool-input flag after each translated line, so the lines of a bridge
+/// group before a rejection keep the Responses usage details and the rejected line and
+/// those after it do not.
+#[test]
+fn xai_tool_rejection_mid_group_keeps_earlier_post_processing() {
+    const FIRST: &[u8] = br#"data: {"type":"response.completed","response":{"id":"r1","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}"#;
+    const REJECTED: &[u8] = br#"data: {"type":"response.completed","response":{"id":"r2","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}"#;
+    const LATER: &[u8] = br#"data: {"type":"response.completed","response":{"id":"r3","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}"#;
+    let body = Bytes::from_static(br#"{"model":"grok-4","input":[]}"#);
+    let req = ExecRequest {
+        portable_output: false,
+        operation: Operation::Generate,
+        source_format: Format::OpenAIResponse,
+        response_format: Format::OpenAIResponse,
+        requested_model: "grok-4".into(),
+        model: "grok-4".into(),
+        original_body: body.clone(),
+        body,
+        stream: true,
+        alt: None,
+        session: None,
+        execution_session: None,
+        derived_session: None,
+        resolved_model: None,
+        usage: Default::default(),
+        request_path: String::new(),
+        headers: Default::default(),
+        caller: Caller {
+            principal: String::new(),
+            source: "authorization",
+        },
+    };
+    let prepared = Prepared {
+        base_model: "grok-4".into(),
+        original_payload: b"{}".to_vec(),
+        body: b"{}".to_vec(),
+        namespace_tools: Default::default(),
+        client_declared_tools: Default::default(),
+        session_id: String::new(),
+        replay_scope: Default::default(),
+        filter_internal_x_search: false,
+        web_search_alias: String::new(),
+        apply_patch: apply_patch::State::new(Format::OpenAIResponse, b"{}", b"{}"),
+    };
+    let mut pipeline = Pipeline::new(&req, prepared, Arc::new(replay::Store::default()), Default::default());
+    let translator = RejectsOn {
+        reject: REJECTED,
+        failed: false,
+    };
+    pipeline.delivery =
+        crate::delivery::Shape::XaiLines.stream_with_translator(Format::OpenAIResponse, Some(Box::new(translator)));
+    let detailed = ensure_responses_usage_details(FIRST);
+    assert_ne!(detailed, FIRST);
+    let out: Vec<Vec<Bytes>> = [FIRST, REJECTED, LATER]
+        .iter()
+        .map(|line| pipeline.translate(line).unwrap())
+        .collect();
+    assert_eq!(
+        out,
+        [
+            vec![Bytes::from(detailed)],
+            vec![Bytes::from_static(REJECTED)],
+            vec![Bytes::from_static(LATER)],
+        ]
+    );
+}
