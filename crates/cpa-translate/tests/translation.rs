@@ -193,7 +193,8 @@ fn shown_fault(fault: &Fault) -> Vec<u8> {
 /// AI Studio's relay chunk (the whole fixture), Devin's events (each SSE event's data
 /// payload), or Claude's and Codex's processed events. xAI and Meta get each scanned
 /// line as a one-line group. Input stops at the first fault, and once the shape ended the
-/// stream itself (an OpenAI-compatible `[DONE]` frame), as the executor's stream does.
+/// stream itself (an OpenAI-compatible `[DONE]` frame, whose steps carry the clean end),
+/// as the executor's stream does.
 /// The apply_patch Responses bridge and xAI's and Meta's line rewrites are not modeled:
 /// no fixture asks for apply_patch.
 fn run_shape(shape: Shape, client: Format, ctx: &ResponseCtx<'_>, sse: &[u8]) -> Vec<u8> {
@@ -223,11 +224,8 @@ fn run_shape(shape: Shape, client: Format, ctx: &ResponseCtx<'_>, sse: &[u8]) ->
             }
             return out;
         }
-        if render(delivery.line(input), &mut out) {
+        if render(delivery.line(input), &mut out) || delivery.ended() {
             return out;
-        }
-        if delivery.ended() {
-            break;
         }
     }
     render(delivery.end(End::Clean), &mut out);

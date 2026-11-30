@@ -674,12 +674,9 @@ fn frames(
                     // AppendAPIResponseChunk per scanned line.
                     state.capture.chunk(&line);
                     let steps = state.delivery.line(&line);
-                    if state.apply(steps) {
-                        ended = true;
-                    } else if state.delivery.ended() {
-                        // A `[DONE]` frame ends the scan.
-                        let steps = state.delivery.end(End::Clean);
-                        state.apply(steps);
+                    // A fault ends the scan, and so does a `[DONE]` frame, whose steps
+                    // already carry the clean end.
+                    if state.apply(steps) || state.delivery.ended() {
                         ended = true;
                     }
                 }

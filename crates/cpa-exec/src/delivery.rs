@@ -282,9 +282,10 @@ struct OpenAIFrames {
     data: Vec<Vec<u8>>,
     /// A choice carried a `finish_reason`.
     saw_finish: bool,
-    /// A `[DONE]` frame went through the translator, which ends the stream (see
-    /// [`Delivery::ended`]).
+    /// A `[DONE]` frame went through the translator.
     seen_done: bool,
+    /// A `[DONE]` frame ended the stream (see [`Delivery::ended`]).
+    ended: bool,
 }
 
 impl Delivery {
@@ -292,6 +293,9 @@ impl Delivery {
     /// depending on the shape.
     pub fn line(&mut self, input: &[u8]) -> Vec<Step> {
         let mut steps = Vec::new();
+        if self.ended() {
+            return steps;
+        }
         match self.shape {
             Shape::GeminiPayloads => {
                 self.note_finish(input);
@@ -398,7 +402,9 @@ impl Delivery {
     /// input failed.
     pub fn close_group(&mut self) -> Vec<Step> {
         let mut steps = Vec::new();
-        self.checked(&mut steps);
+        if !self.ended() {
+            self.checked(&mut steps);
+        }
         steps
     }
 
@@ -407,16 +413,17 @@ impl Delivery {
         self.translator.as_ref().is_some_and(|t| t.tool_input_failed())
     }
 
-    /// True once the shape ended the stream itself (an OpenAI-compatible `[DONE]` frame).
-    /// The caller stops reading and runs [`Delivery::end`] with [`End::Clean`].
+    /// True once the shape ended the stream itself: an OpenAI-compatible `[DONE]` frame
+    /// ran the clean end in the batch that carried it, or its translation faulted. The
+    /// caller stops reading; every later call returns no steps.
     pub fn ended(&self) -> bool {
-        matches!(&self.state, ShapeState::OpenAI(frames) if frames.seen_done)
+        matches!(&self.state, ShapeState::OpenAI(frames) if frames.ended)
     }
 
     /// [`Shape::GeminiWholeFrames`]: a whole relay HTTP response, then the clean end.
     pub fn whole(&mut self, payload: &[u8]) -> Vec<Step> {
         let mut steps = Vec::new();
-        if !self.translate(payload, Source::Event, &mut steps) {
+        if !self.ended() && !self.translate(payload, Source::Event, &mut steps) {
             steps.extend(self.end(End::Clean));
         }
         steps
@@ -437,8 +444,9 @@ impl Delivery {
     /// before more chunks. An Interactions client gets `data: [DONE]` instead. A broken
     /// end only finalizes, and the executor may still send events after it.
     ///
-    /// OpenAI frames: a clean end processes a pending frame that has data unless `[DONE]`
-    /// was seen, then finalizes; without `[DONE]`, a Responses client, or a Claude client
+    /// OpenAI frames: a `[DONE]` frame runs this clean end itself (see
+    /// [`Delivery::ended`]). A clean end processes a pending frame that has data, then
+    /// finalizes; without `[DONE]`, a Responses client, or a Claude client
     /// whose stream carried no `finish_reason`, gets [`Fault::MissingFinish`] and every
     /// other client a synthetic `data: [DONE]`; then the final flush. Kimi chat lines: a
     /// clean end finalizes, then sends `[DONE]` and the final flush. Both shapes' broken
@@ -452,6 +460,9 @@ impl Delivery {
     /// tool-input check.
     pub fn end(&mut self, end: End) -> Vec<Step> {
         let mut steps = Vec::new();
+        if self.ended() {
+            return steps;
+        }
         match (self.shape, end) {
             (Shape::GeminiPayloads | Shape::GeminiRawLines, End::Broken) => {
                 self.finalize(&mut steps);
@@ -618,13 +629,18 @@ impl Delivery {
                 .any(|choice| !go_trim_space(&choice.get("finish_reason").bytes()).is_empty());
         }
         let source = if done { Source::Done } else { Source::Event };
-        if self.translate(&[&b"data: "[..], payload, b"\n\n"].concat(), source, steps) {
-            return true;
+        let failed = self.translate(&[&b"data: "[..], payload, b"\n\n"].concat(), source, steps);
+        if !done {
+            return failed;
         }
-        if done && let ShapeState::OpenAI(frames) = &mut self.state {
-            frames.seen_done = true;
+        if let ShapeState::OpenAI(frames) = &mut self.state {
+            frames.seen_done = !failed;
+            frames.ended = true;
         }
-        false
+        if !failed {
+            self.openai_end(steps);
+        }
+        true
     }
 
     /// The OpenAI-compatible clean end (see [`Delivery::end`]).
