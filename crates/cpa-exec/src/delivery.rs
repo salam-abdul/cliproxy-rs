@@ -5,8 +5,9 @@
 //! input the translator really sees.
 //!
 //! A [`Delivery`] owns the translator and returns [`Step`]s. Client-side work (framing
-//! for the client, usage details, the Claude input-token estimate, usage and capture
-//! sinks, and building the error a fault ends the stream with) stays in the executor.
+//! for the client, usage details on translated chunks, the Claude input-token estimate,
+//! usage and capture sinks, and building the error a fault ends the stream with) stays
+//! in the executor. Meta's usage details on the input line are a shape edit.
 
 use bytes::Bytes;
 use cpa_common::json as gj;
@@ -44,9 +45,21 @@ pub enum Shape {
     /// stripped.
     OpenAILines,
     /// `kimi.rs` native Responses translated for another client: each non-empty scanned
-    /// line, one trailing blank line stripped. Its non-stream step also serves the
-    /// OpenAI-compatible compact call, whose body is OpenAI Responses.
+    /// line, one trailing blank line stripped.
     ResponsesLines,
+    /// `codex.rs` `translate_stream`: each processed Codex event. Tool input is not
+    /// checked: the executor keeps streaming after a rejection and reads
+    /// [`Delivery::tool_input_failed`] to skip its post-processing.
+    CodexEvents,
+    /// `xai.rs`: the apply_patch bridge's lines for one upstream line, fed with
+    /// [`Delivery::part`] and closed with [`Delivery::close_group`].
+    XaiLines,
+    /// `meta.rs`: as xAI, with one trailing blank line stripped, Responses usage details
+    /// added to each line for a Responses client, and that client's frame flushed after
+    /// a line that ended in a blank line.
+    MetaLines,
+    /// `translate.rs`: each native SSE event the Claude relay yields.
+    ClaudeEvents,
 }
 
 /// How the upstream stream ended.
@@ -95,7 +108,7 @@ pub enum Fault {
     /// An OpenAI-compatible frame Go rejects; the text is the error message.
     Malformed(&'static str),
     /// The translator rejected apply_patch tool input during the finalization at the end
-    /// of an OpenAI or Responses stream.
+    /// of an OpenAI-compatible, Kimi chat or Claude-upstream stream.
     FinalizeApplyPatch,
 }
 
@@ -134,6 +147,10 @@ impl Shape {
             Shape::OpenAIFrames => "compat",
             Shape::OpenAILines => "kimi",
             Shape::ResponsesLines => "kimi-responses",
+            Shape::CodexEvents => "codex",
+            Shape::XaiLines => "xai",
+            Shape::MetaLines => "meta",
+            Shape::ClaudeEvents => "claude",
         }
     }
 
@@ -145,6 +162,8 @@ impl Shape {
             Shape::InteractionsLines | Shape::InteractionsEvents => Format::Interactions,
             Shape::OpenAIFrames | Shape::OpenAILines => Format::OpenAI,
             Shape::ResponsesLines => Format::OpenAIResponse,
+            Shape::CodexEvents | Shape::XaiLines | Shape::MetaLines => Format::Codex,
+            Shape::ClaudeEvents => Format::Claude,
         }
     }
 
@@ -157,7 +176,8 @@ impl Shape {
             Format::Interactions => &[Shape::InteractionsLines, Shape::InteractionsEvents],
             Format::OpenAI => &[Shape::OpenAIFrames, Shape::OpenAILines],
             Format::OpenAIResponse => &[Shape::ResponsesLines],
-            _ => &[],
+            Format::Codex => &[Shape::CodexEvents, Shape::XaiLines, Shape::MetaLines],
+            Format::Claude => &[Shape::ClaudeEvents],
         }
     }
 
@@ -177,9 +197,9 @@ impl Shape {
 
     /// A delivery for `client` with the registered translator, built with this shape's
     /// options, or without a registered pair one that passes each event through (Go's
-    /// `TranslateStream` fallback; [`Identity`] for OpenAI-compatible frames). Devin and
-    /// Kimi translate nothing without a pair, and Devin frames events itself for an
-    /// Interactions client.
+    /// `TranslateStream` fallback; [`Identity`] for OpenAI-compatible frames,
+    /// [`PassThrough`] for xAI). Devin, Kimi, Codex, Meta and Claude translate nothing
+    /// without a pair, and Devin frames events itself for an Interactions client.
     pub fn stream(self, client: Format, ctx: &ResponseCtx<'_>) -> Delivery {
         if self == Shape::InteractionsEvents && client == Format::Interactions {
             return self.stream_with_translator(client, None);
@@ -193,8 +213,14 @@ impl Shape {
     /// The translator without a registered pair (see [`Shape::stream`]).
     fn fallback(self, options: StreamOptions) -> Option<Box<dyn StreamTranslator>> {
         match self {
-            Shape::InteractionsEvents | Shape::OpenAILines | Shape::ResponsesLines => None,
+            Shape::InteractionsEvents
+            | Shape::OpenAILines
+            | Shape::ResponsesLines
+            | Shape::CodexEvents
+            | Shape::MetaLines
+            | Shape::ClaudeEvents => None,
             Shape::OpenAIFrames => Some(Box::new(Identity)),
+            Shape::XaiLines => Some(Box::new(PassThrough)),
             _ => Some(Box::new(Unregistered(options))),
         }
     }
@@ -212,20 +238,20 @@ impl Shape {
             seen_done: false,
         }
     }
+}
 
-    /// The non-stream translation: the registered transform, or the body itself when
-    /// none is registered. A failed or empty translation is [`Fault::ApplyPatch`] (Go's
-    /// empty-output check).
-    pub fn body(self, client: Format, ctx: &ResponseCtx<'_>, data: &[u8]) -> Result<Vec<u8>, Fault> {
-        let out = match cpa_translate::pair(client, self.upstream()) {
-            Some(pair) => (pair.non_stream)(ctx, data).map_err(|_| Fault::ApplyPatch)?,
-            None => data.to_vec(),
-        };
-        if out.is_empty() {
-            return Err(Fault::ApplyPatch);
-        }
-        Ok(out)
+/// The non-stream translation of an `upstream` body for `client`: the registered
+/// transform, or the body itself when none is registered. A failed or empty translation
+/// is [`Fault::ApplyPatch`] (Go's empty-output check).
+pub fn body(client: Format, upstream: Format, ctx: &ResponseCtx<'_>, data: &[u8]) -> Result<Vec<u8>, Fault> {
+    let out = match cpa_translate::pair(client, upstream) {
+        Some(pair) => (pair.non_stream)(ctx, data).map_err(|_| Fault::ApplyPatch)?,
+        None => data.to_vec(),
+    };
+    if out.is_empty() {
+        return Err(Fault::ApplyPatch);
     }
+    Ok(out)
 }
 
 /// The translator and per-stream state of one shape.
@@ -309,8 +335,62 @@ impl Delivery {
                     self.translate(line, Source::Event, &mut steps);
                 }
             }
+            Shape::CodexEvents => {
+                self.send(input, Source::Event, &mut steps);
+            }
+            Shape::ClaudeEvents => {
+                self.translate(input, Source::Event, &mut steps);
+            }
+            Shape::XaiLines | Shape::MetaLines => {
+                steps = self.part(input);
+                if !steps.iter().any(|step| matches!(step, Step::Fault(_))) {
+                    steps.extend(self.close_group());
+                }
+            }
         }
         steps
+    }
+
+    /// One line of a bridge group (xAI and Meta), without the tool-input check, which
+    /// [`Delivery::close_group`] runs once for the group. Any other shape: [`Delivery::line`].
+    pub fn part(&mut self, input: &[u8]) -> Vec<Step> {
+        let mut steps = Vec::new();
+        match self.shape {
+            Shape::XaiLines => {
+                self.send(input, Source::Event, &mut steps);
+            }
+            Shape::MetaLines => {
+                // Bridge frames end in a blank line; Go hands the translator the whole
+                // chunk, which it trims, and a Responses route's framer ends the frame at
+                // that blank line.
+                let complete = input.ends_with(b"\n\n");
+                let line = input.strip_suffix(b"\n\n").unwrap_or(input);
+                let responses = self.client == Format::OpenAIResponse;
+                let line = if responses {
+                    crate::openai_compat_payload::ensure_responses_usage_details(line)
+                } else {
+                    line.to_vec()
+                };
+                if !self.send(&line, Source::Event, &mut steps) && complete && responses {
+                    steps.extend(self.flush().into_iter().map(|chunk| Step::Chunk(Source::Event, chunk)));
+                }
+            }
+            _ => return self.line(input),
+        }
+        steps
+    }
+
+    /// The tool-input check that closes a bridge group: [`Fault::ApplyPatch`] once tool
+    /// input failed.
+    pub fn close_group(&mut self) -> Vec<Step> {
+        let mut steps = Vec::new();
+        self.checked(&mut steps);
+        steps
+    }
+
+    /// Whether the translator rejected apply_patch tool input.
+    pub fn tool_input_failed(&self) -> bool {
+        self.translator.as_ref().is_some_and(|t| t.tool_input_failed())
     }
 
     /// True once the shape ended the stream itself (an OpenAI-compatible `[DONE]` frame).
@@ -350,8 +430,12 @@ impl Delivery {
     /// clean end finalizes, then sends `[DONE]` and the final flush. Both shapes' broken
     /// end only finalizes, their finalization fails with [`Fault::FinalizeApplyPatch`],
     /// and neither checks tool input after the synthetic `[DONE]` or the final flush.
-    /// Kimi Responses lines: a clean end is only the final flush, and a broken end does
-    /// nothing.
+    /// Kimi Responses lines, Codex events, and xAI and Meta lines: a clean end is only
+    /// the final flush, with no tool-input check after it, and a broken end does nothing.
+    ///
+    /// Claude events, either way: finalization, whose failure is
+    /// [`Fault::FinalizeApplyPatch`], then for a clean end the final flush with no
+    /// tool-input check.
     pub fn end(&mut self, end: End) -> Vec<Step> {
         let mut steps = Vec::new();
         match (self.shape, end) {
@@ -404,10 +488,16 @@ impl Delivery {
                     || self.send(b"[DONE]", Source::Done, &mut steps)
                     || self.close(&mut steps);
             }
-            (Shape::ResponsesLines, End::Clean) => {
+            (Shape::ResponsesLines | Shape::CodexEvents | Shape::XaiLines | Shape::MetaLines, End::Clean) => {
                 self.close(&mut steps);
             }
-            (Shape::ResponsesLines, End::Broken) => {}
+            (Shape::ResponsesLines | Shape::CodexEvents | Shape::XaiLines | Shape::MetaLines, End::Broken) => {}
+            (Shape::ClaudeEvents, End::Clean) => {
+                let _ = self.finalize(&mut steps) || self.close(&mut steps);
+            }
+            (Shape::ClaudeEvents, End::Broken) => {
+                self.finalize(&mut steps);
+            }
         }
         steps
     }
@@ -573,7 +663,7 @@ impl Delivery {
         let chunks = translator.finalize_tool_input();
         steps.extend(chunks.into_iter().map(|chunk| Step::Chunk(Source::Finalize, chunk)));
         match self.shape {
-            Shape::OpenAIFrames | Shape::OpenAILines => {
+            Shape::OpenAIFrames | Shape::OpenAILines | Shape::ClaudeEvents => {
                 let failed = translator.tool_input_failed();
                 if failed {
                     steps.push(Step::Fault(Fault::FinalizeApplyPatch));
@@ -690,8 +780,8 @@ pub(crate) fn line_event(line: &[u8]) -> Vec<u8> {
 }
 
 /// Go's `TranslateStream` without a registered transform: the payload as one chunk.
-/// Every shape but Devin's uses it when no pair is registered (today a Codex client of a
-/// Gemini upstream). Executors that pass scanned lines as line events get the line back
+/// The Gemini, Antigravity, Vertex, AI Studio and Interactions-lines shapes use it when no
+/// pair is registered (today a Codex client of a Gemini upstream). Executors that pass scanned lines as line events get the line back
 /// without the terminator.
 #[derive(Default)]
 pub(crate) struct Unregistered(pub(crate) StreamOptions);
@@ -734,3 +824,17 @@ impl StreamTranslator for Identity {
 #[cfg(test)]
 #[path = "delivery_tests.rs"]
 mod tests;
+
+/// xAI without a registered pair: every event as one chunk, `[DONE]` included (Go's
+/// `TranslateStream` returns the line).
+pub(crate) struct PassThrough;
+
+impl StreamTranslator for PassThrough {
+    fn event(&mut self, event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        Ok(vec![Bytes::copy_from_slice(event)])
+    }
+
+    fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        Ok(Vec::new())
+    }
+}

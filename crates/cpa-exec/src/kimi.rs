@@ -481,8 +481,7 @@ async fn execute_chat(
         // Go observes the response model now and publishes the usage once translated.
         report_model(&req.usage, Format::OpenAI, &data);
         // A translator error or empty output is Go's apply_patch 502.
-        let out = Shape::OpenAILines
-            .body(req.response_format, &ctx, &data)
+        let out = crate::delivery::body(req.response_format, Format::OpenAI, &ctx, &data)
             .map_err(|_| crate::upstream::apply_patch_error())?;
         req.usage.response_body(Format::OpenAI, &data);
         ResponseBody::Buffered(Bytes::from(if req.response_format == Format::OpenAIResponse {
@@ -783,8 +782,7 @@ async fn execute_responses(
             _ => return Err(crate::upstream::apply_patch_error()),
         };
         let out = match response_pair {
-            Some(_) => Shape::ResponsesLines
-                .body(req.response_format, &ctx, &out)
+            Some(_) => crate::delivery::body(req.response_format, Format::OpenAIResponse, &ctx, &out)
                 .map_err(|_| crate::upstream::apply_patch_error())?,
             None => out,
         };

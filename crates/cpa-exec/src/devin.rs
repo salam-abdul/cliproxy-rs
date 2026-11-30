@@ -577,8 +577,7 @@ impl DevinExecutor {
                 return Err(e);
             }
         };
-        let out = Shape::InteractionsEvents
-            .body(response_format, &ctx, &interactions)
+        let out = crate::delivery::body(response_format, Format::Interactions, &ctx, &interactions)
             .map_err(|_| crate::upstream::apply_patch_error())?;
         if req.usage.enabled() {
             req.usage

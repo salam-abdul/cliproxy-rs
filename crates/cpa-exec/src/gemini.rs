@@ -375,8 +375,8 @@ fn identifier(credential: &Credential) -> &'static str {
     }
 }
 
-/// `TranslateNonStream`: the shape's non-stream translation, with Go's answer to an
-/// empty or failed one; then Responses usage details.
+/// `TranslateNonStream`: the non-stream translation of the shape's upstream format, with
+/// Go's answer to an empty or failed one; then Responses usage details.
 pub(crate) fn translate_non_stream(
     req: &ExecRequest,
     shape: Shape,
@@ -384,8 +384,7 @@ pub(crate) fn translate_non_stream(
     data: &[u8],
 ) -> Result<Bytes, ExecError> {
     let response = req.response_format;
-    let mut out = shape
-        .body(response, &response_ctx(req, translated), data)
+    let mut out = crate::delivery::body(response, shape.upstream(), &response_ctx(req, translated), data)
         .map_err(|_| crate::upstream::apply_patch_error())?;
     if response == Format::OpenAIResponse {
         out = crate::openai_compat_payload::ensure_responses_usage_details(&out);

@@ -22,7 +22,7 @@ fn ctx() -> ResponseCtx<'static> {
 #[test]
 fn body_without_a_pair_passes_the_body_through() {
     assert!(cpa_translate::pair(Format::Codex, Format::Gemini).is_none());
-    let body = Shape::GeminiPayloads.body(Format::Codex, &ctx(), br#"{"a":1}"#);
+    let body = super::body(Format::Codex, Format::Gemini, &ctx(), br#"{"a":1}"#);
     assert_eq!(body, Ok(br#"{"a":1}"#.to_vec()));
 }
 
@@ -32,8 +32,16 @@ fn body_matches_the_registered_transform() {
     let expected = (pair.non_stream)(&ctx(), GEMINI_TEXT).unwrap();
     assert!(!expected.is_empty());
     assert_eq!(
-        Shape::GeminiPayloads.body(Format::OpenAI, &ctx(), GEMINI_TEXT),
+        super::body(Format::OpenAI, Format::Gemini, &ctx(), GEMINI_TEXT),
         Ok(expected)
+    );
+}
+
+#[test]
+fn body_rejects_empty_output() {
+    assert_eq!(
+        super::body(Format::Codex, Format::Gemini, &ctx(), b""),
+        Err(Fault::ApplyPatch)
     );
 }
 
@@ -47,17 +55,32 @@ fn for_upstream_lists_the_shared_shape_first() {
         [Shape::OpenAIFrames, Shape::OpenAILines]
     );
     assert_eq!(Shape::for_upstream(Format::OpenAIResponse), [Shape::ResponsesLines]);
-    assert!(Shape::for_upstream(Format::Codex).is_empty());
+    assert_eq!(
+        Shape::for_upstream(Format::Codex),
+        [Shape::CodexEvents, Shape::XaiLines, Shape::MetaLines]
+    );
+    assert_eq!(Shape::for_upstream(Format::Claude), [Shape::ClaudeEvents]);
     for upstream in [
         Format::Gemini,
         Format::Antigravity,
         Format::Interactions,
         Format::OpenAI,
         Format::OpenAIResponse,
+        Format::Codex,
+        Format::Claude,
     ] {
         for shape in Shape::for_upstream(upstream) {
             assert_eq!(shape.upstream(), upstream, "{}", shape.name());
         }
+    }
+    for (shape, name, upstream) in [
+        (Shape::CodexEvents, "codex", Format::Codex),
+        (Shape::XaiLines, "xai", Format::Codex),
+        (Shape::MetaLines, "meta", Format::Codex),
+        (Shape::ClaudeEvents, "claude", Format::Claude),
+    ] {
+        assert_eq!(shape.name(), name);
+        assert_eq!(shape.upstream(), upstream, "{name}");
     }
 }
 
@@ -470,6 +493,8 @@ struct ToolCheck {
     fail_on: Option<&'static [u8]>,
     fail_on_finalize: bool,
     failed: bool,
+    /// `flush_frames` answers `flushed`.
+    flush: bool,
 }
 
 impl StreamTranslator for ToolCheck {
@@ -489,6 +514,14 @@ impl StreamTranslator for ToolCheck {
 
     fn tool_input_failed(&self) -> bool {
         self.failed
+    }
+
+    fn flush_frames(&mut self) -> Vec<Bytes> {
+        if self.flush {
+            vec![Bytes::from_static(b"flushed")]
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -746,4 +779,151 @@ fn identity_drops_done_and_passes_events() {
         identity.event(b"data: {}\n\n").unwrap(),
         [Bytes::from_static(b"data: {}\n\n")]
     );
+}
+
+fn chunks(steps: &[Step]) -> Vec<&[u8]> {
+    steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Chunk(_, chunk) => Some(&chunk[..]),
+            _ => None,
+        })
+        .collect()
+}
+
+fn checked(shape: Shape, client: Format, check: ToolCheck) -> super::Delivery {
+    shape.stream_with_translator(client, Some(Box::new(check)))
+}
+
+#[test]
+fn codex_events_translate_without_a_tool_check() {
+    let check = ToolCheck {
+        fail_on: Some(b"e1"),
+        ..Default::default()
+    };
+    let mut delivery = checked(Shape::CodexEvents, Format::OpenAI, check);
+    let steps = delivery.line(b"e1");
+    assert_eq!(sources(&steps), [Source::Event]);
+    assert!(faults(&steps).is_empty());
+    assert!(delivery.tool_input_failed());
+    assert_eq!(
+        delivery.end(End::Clean),
+        [Step::Chunk(Source::Finish, Bytes::from_static(b"finish"))]
+    );
+}
+
+#[test]
+fn codex_xai_and_meta_broken_ends_do_nothing() {
+    for shape in [Shape::CodexEvents, Shape::XaiLines, Shape::MetaLines] {
+        let mut delivery = checked(shape, Format::OpenAI, ToolCheck::default());
+        assert!(delivery.end(End::Broken).is_empty(), "{}", shape.name());
+        assert_eq!(sources(&delivery.end(End::Clean)), [Source::Finish], "{}", shape.name());
+    }
+}
+
+#[test]
+fn claude_rejection_follows_the_event_chunks() {
+    let check = ToolCheck {
+        fail_on: Some(b"e1"),
+        ..Default::default()
+    };
+    let mut delivery = checked(Shape::ClaudeEvents, Format::OpenAI, check);
+    let steps = delivery.line(b"e1");
+    assert_eq!(sources(&steps), [Source::Event]);
+    assert_eq!(steps.last(), Some(&Step::Fault(Fault::ApplyPatch)));
+}
+
+#[test]
+fn claude_end_finalizes_then_flushes() {
+    let mut delivery = checked(Shape::ClaudeEvents, Format::OpenAI, ToolCheck::default());
+    assert_eq!(sources(&delivery.end(End::Clean)), [Source::Finalize, Source::Finish]);
+    let mut delivery = checked(Shape::ClaudeEvents, Format::OpenAI, ToolCheck::default());
+    assert_eq!(sources(&delivery.end(End::Broken)), [Source::Finalize]);
+}
+
+#[test]
+fn claude_finalize_failure_skips_the_flush() {
+    for end in [End::Clean, End::Broken] {
+        let check = ToolCheck {
+            fail_on_finalize: true,
+            ..Default::default()
+        };
+        let mut delivery = checked(Shape::ClaudeEvents, Format::OpenAI, check);
+        let steps = delivery.end(end);
+        assert_eq!(sources(&steps), [Source::Finalize]);
+        assert_eq!(steps.last(), Some(&Step::Fault(Fault::FinalizeApplyPatch)));
+    }
+}
+
+#[test]
+fn grouped_lines_check_tool_input_once_per_group() {
+    for shape in [Shape::XaiLines, Shape::MetaLines] {
+        let check = ToolCheck {
+            fail_on: Some(b"l1"),
+            ..Default::default()
+        };
+        let mut delivery = checked(shape, Format::OpenAI, check);
+        let first = delivery.part(b"l1");
+        assert_eq!(sources(&first), [Source::Event], "{}", shape.name());
+        assert!(faults(&first).is_empty(), "{}", shape.name());
+        assert!(delivery.tool_input_failed());
+        assert_eq!(sources(&delivery.part(b"l2")), [Source::Event], "{}", shape.name());
+        assert_eq!(
+            delivery.close_group(),
+            [Step::Fault(Fault::ApplyPatch)],
+            "{}",
+            shape.name()
+        );
+    }
+}
+
+#[test]
+fn a_one_line_group_is_a_line() {
+    let check = ToolCheck {
+        fail_on: Some(b"l1"),
+        ..Default::default()
+    };
+    let mut delivery = checked(Shape::XaiLines, Format::OpenAI, check);
+    let steps = delivery.line(b"l1");
+    assert_eq!(sources(&steps), [Source::Event]);
+    assert_eq!(steps.last(), Some(&Step::Fault(Fault::ApplyPatch)));
+}
+
+#[test]
+fn meta_part_strips_one_blank_line_and_flushes_complete_responses_lines() {
+    let (mut delivery, seen) = scripted(Shape::MetaLines, Format::OpenAI);
+    delivery.part(b"data: {\"a\":1}\n\n\n\n");
+    assert_eq!(*seen.lock().unwrap(), [b"data: {\"a\":1}\n\n".to_vec()]);
+
+    let flushing = || ToolCheck {
+        flush: true,
+        ..Default::default()
+    };
+    let mut delivery = checked(Shape::MetaLines, Format::OpenAIResponse, flushing());
+    assert_eq!(chunks(&delivery.part(b"x\n\n")), [&b"chunk"[..], b"flushed"]);
+    assert_eq!(chunks(&delivery.part(b"x")), [&b"chunk"[..]]);
+    let mut delivery = checked(Shape::MetaLines, Format::OpenAI, flushing());
+    assert_eq!(chunks(&delivery.part(b"x\n\n")), [&b"chunk"[..]]);
+}
+
+#[test]
+fn meta_adds_responses_usage_details_to_the_input_line() {
+    let line: &[u8] =
+        br#"data: {"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":2}}}"#;
+    let expected = crate::openai_compat_payload::ensure_responses_usage_details(line);
+    assert_ne!(expected, line);
+    let (mut delivery, seen) = scripted(Shape::MetaLines, Format::OpenAIResponse);
+    delivery.part(line);
+    assert_eq!(*seen.lock().unwrap(), [expected]);
+    let (mut delivery, seen) = scripted(Shape::MetaLines, Format::OpenAI);
+    delivery.part(line);
+    assert_eq!(*seen.lock().unwrap(), [line.to_vec()]);
+}
+
+#[test]
+fn xai_without_a_pair_passes_every_line_through() {
+    assert!(cpa_translate::pair(Format::Codex, Format::Codex).is_none());
+    let mut delivery = Shape::XaiLines.stream(Format::Codex, &ctx());
+    assert_eq!(chunks(&delivery.line(b"data: [DONE]")), [&b"data: [DONE]"[..]]);
+    assert!(delivery.end(End::Clean).is_empty());
 }
