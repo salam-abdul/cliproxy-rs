@@ -768,20 +768,6 @@ fn buffered(req: &ExecRequest, mut p: Prepared, store: &replay::Store, data: &[u
     Err(model_status_error(408, DISCONNECTED))
 }
 
-/// Same-format passthrough when no pair is registered (Go's TranslateStream returns
-/// the line).
-struct Identity;
-
-impl StreamTranslator for Identity {
-    fn event(&mut self, event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
-        Ok(vec![Bytes::copy_from_slice(event)])
-    }
-
-    fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
-        Ok(Vec::new())
-    }
-}
-
 /// The ExecuteStream goroutine: Go's line state machine (pending `event:` lines, reasoning
 /// summary normalization, namespace and alias restoration, the X Search filter), every
 /// resulting line translated for the client.
@@ -814,7 +800,7 @@ impl Pipeline {
                 translated_request: &p.body,
                 portable: false,
             }),
-            None => Box::new(Identity),
+            None => Box::new(crate::delivery::PassThrough),
         };
         let original = Bytes::from(p.original_payload.clone());
         Self {
