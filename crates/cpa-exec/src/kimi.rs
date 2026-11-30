@@ -28,10 +28,11 @@ use cpa_core::config::go_trim_space;
 use cpa_core::credential::{Credential, MetadataPatch};
 use cpa_core::exec::{ExecError, ExecRequest, ExecResponse, ExecStream, FailureScope, Operation, ResponseBody};
 use cpa_core::format::Format;
-use cpa_translate::{RequestCtx, ResponseCtx, StreamTranslator, apply_patch_responses};
+use cpa_translate::{RequestCtx, ResponseCtx, apply_patch_responses};
 use futures_util::StreamExt;
 
 use crate::claude::{ClaudeExecutor, Delegation};
+use crate::delivery::{Delivery, End, Fault, Shape, Step};
 use crate::kimi_auth::{self, DeviceFlow};
 use crate::kimi_http::{
     BUILD_VERSION, credential_headers, go_arch, go_os, hostname, payload_rules, refresh_due, rfc3339_local_now,
@@ -409,9 +410,9 @@ async fn execute_chat(
     if cpa_translate::pair(req.source_format, Format::OpenAI).is_none() {
         return Err(not_registered("Kimi request"));
     }
-    let Some(response_pair) = cpa_translate::pair(req.response_format, Format::OpenAI) else {
+    if cpa_translate::pair(req.response_format, Format::OpenAI).is_none() {
         return Err(not_registered("Kimi response"));
-    };
+    }
     // Go: helps.TranslateRequestWithCodexMultiAgentV2 (no target executor, not compat).
     let codex_client = crate::codex_client::Client::new(&req.headers, cfg, "", false);
     let translate = |body: &[u8], stream: bool| {
@@ -472,8 +473,7 @@ async fn execute_chat(
         );
         ResponseBody::Stream(translate_lines(
             tapped,
-            (response_pair.stream)(&ctx),
-            StreamEnd::Chat,
+            Shape::OpenAILines.stream(req.response_format, &ctx),
             usage,
         ))
     } else {
@@ -481,10 +481,9 @@ async fn execute_chat(
         // Go observes the response model now and publishes the usage once translated.
         report_model(&req.usage, Format::OpenAI, &data);
         // A translator error or empty output is Go's apply_patch 502.
-        let out = (response_pair.non_stream)(&ctx, &data)
-            .ok()
-            .filter(|out| !out.is_empty())
-            .ok_or_else(crate::upstream::apply_patch_error)?;
+        let out = Shape::OpenAILines
+            .body(req.response_format, &ctx, &data)
+            .map_err(|_| crate::upstream::apply_patch_error())?;
         req.usage.response_body(Format::OpenAI, &data);
         ResponseBody::Buffered(Bytes::from(if req.response_format == Format::OpenAIResponse {
             ensure_responses_usage_details(&out)
@@ -499,95 +498,55 @@ async fn execute_chat(
     })
 }
 
-/// How the Go loop ends a translated stream.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StreamEnd {
-    /// Chat Completions (executeStream): EndApplyPatchStream, then a synthetic `[DONE]`.
-    Chat,
-    /// Native Responses translated for another client (executeResponsesStream): neither.
-    Responses,
-}
-
-/// Go's per-line stream loop: each non-empty scanned line goes through the translator.
-/// A translator that rejects apply_patch input ends the stream after that line's frames
-/// with a 502 (StopApplyPatchStream). At the end Chat streams finalize tool input
-/// (EndApplyPatchStream) and translate a synthetic `[DONE]`, even after a scan error; the
-/// scan error follows. Before any terminal error the Responses route flushes the frame it
-/// is still joining.
-fn translate_lines(
-    upstream: ExecStream,
-    translator: Box<dyn StreamTranslator>,
-    end: StreamEnd,
-    usage: DeferredUsage,
-) -> ExecStream {
+/// Go's per-line stream loop over a Kimi [`Delivery`]: each scanned line goes through
+/// the translator. A translator that rejects apply_patch input ends the stream after that
+/// line's frames with a 502 (StopApplyPatchStream). At the end Chat streams finalize tool
+/// input (EndApplyPatchStream) and translate a synthetic `[DONE]`, but after a scan error
+/// they only finalize and the scan error follows. Before any terminal error the Responses
+/// route flushes the frame it is still joining. Usage commits only after a clean end.
+fn translate_lines(upstream: ExecStream, delivery: Delivery, usage: DeferredUsage) -> ExecStream {
     struct State {
         upstream: ExecStream,
-        translator: Box<dyn StreamTranslator>,
+        delivery: Delivery,
         ready: VecDeque<Result<Bytes, ExecError>>,
         done: bool,
-        end: StreamEnd,
         usage: DeferredUsage,
-        failed: bool,
     }
     impl State {
         fn fail(&mut self, error: ExecError) {
             self.done = true;
-            self.failed = true;
-            let flushed = self.translator.flush_frames();
+            let flushed = self.delivery.flush();
             self.ready.extend(flushed.into_iter().map(Ok));
             self.ready.push_back(Err(error));
         }
 
-        /// One translated line; false when the stream has ended. Bridge frames end in a
-        /// blank line; Go hands the translator the whole chunk, which it trims.
-        fn translate(&mut self, line: &[u8]) -> bool {
-            let line = line.strip_suffix(b"\n\n").unwrap_or(line);
-            match self.translator.event(line) {
-                Ok(events) => self.ready.extend(events.into_iter().map(Ok)),
-                Err(error) => {
-                    self.fail(translate_error(error));
-                    return false;
+        /// Queues the chunks of `steps`; true when a fault ended the stream.
+        fn apply(&mut self, steps: Vec<Step>) -> bool {
+            for step in steps {
+                match step {
+                    Step::Chunk(_, chunk) => self.ready.push_back(Ok(chunk)),
+                    Step::Observe(..) => {}
+                    Step::Fault(Fault::Translate(error)) => {
+                        self.fail(translate_error(error));
+                        return true;
+                    }
+                    // The Kimi shapes raise no other fault than a rejected apply_patch.
+                    Step::Fault(_) => {
+                        self.fail(crate::upstream::apply_patch_error());
+                        return true;
+                    }
                 }
             }
-            true
-        }
-
-        fn finish(&mut self, end: Option<Result<Bytes, ExecError>>) {
-            self.done = true;
-            if self.end == StreamEnd::Chat {
-                let finalized = self.translator.finalize_tool_input();
-                self.ready.extend(finalized.into_iter().map(Ok));
-                if self.translator.tool_input_failed() {
-                    return self.fail(crate::upstream::apply_patch_error());
-                }
-            }
-            if let Some(Err(mut error)) = end {
-                if error.scope == FailureScope::Transport && error.headers.is_empty() {
-                    error.scope = FailureScope::Request;
-                }
-                return self.fail(error);
-            }
-            if self.end == StreamEnd::Chat && !self.translate(b"[DONE]") {
-                return;
-            }
-            match self.translator.finish() {
-                Ok(events) => self.ready.extend(events.into_iter().map(Ok)),
-                Err(error) => return self.fail(translate_error(error)),
-            }
-            if !self.failed {
-                self.usage.commit();
-            }
+            false
         }
     }
     futures_util::stream::unfold(
         State {
             upstream,
-            translator,
+            delivery,
             ready: VecDeque::new(),
             done: false,
-            end,
             usage,
-            failed: false,
         },
         move |mut st| async move {
             loop {
@@ -598,13 +557,27 @@ fn translate_lines(
                     return None;
                 }
                 match st.upstream.next().await {
-                    Some(Ok(line)) if line.is_empty() => {}
                     Some(Ok(line)) => {
-                        if st.translate(&line) && st.translator.tool_input_failed() {
-                            st.fail(crate::upstream::apply_patch_error());
+                        let steps = st.delivery.line(&line);
+                        st.apply(steps);
+                    }
+                    Some(Err(mut error)) => {
+                        st.done = true;
+                        let steps = st.delivery.end(End::Broken);
+                        if !st.apply(steps) {
+                            if error.scope == FailureScope::Transport && error.headers.is_empty() {
+                                error.scope = FailureScope::Request;
+                            }
+                            st.fail(error);
                         }
                     }
-                    end => st.finish(end),
+                    None => {
+                        st.done = true;
+                        let steps = st.delivery.end(End::Clean);
+                        if !st.apply(steps) {
+                            st.usage.commit();
+                        }
+                    }
                 }
             }
         },
@@ -794,10 +767,9 @@ async fn execute_responses(
             tapped
         };
         match response_pair {
-            Some(pair) => ResponseBody::Stream(translate_lines(
+            Some(_) => ResponseBody::Stream(translate_lines(
                 bridged,
-                (pair.stream)(&ctx),
-                StreamEnd::Responses,
+                Shape::ResponsesLines.stream(req.response_format, &ctx),
                 usage,
             )),
             // Native Responses clients get every line back, joined into frames.
@@ -811,10 +783,9 @@ async fn execute_responses(
             _ => return Err(crate::upstream::apply_patch_error()),
         };
         let out = match response_pair {
-            Some(pair) => (pair.non_stream)(&ctx, &out)
-                .ok()
-                .filter(|out| !out.is_empty())
-                .ok_or_else(crate::upstream::apply_patch_error)?,
+            Some(_) => Shape::ResponsesLines
+                .body(req.response_format, &ctx, &out)
+                .map_err(|_| crate::upstream::apply_patch_error())?,
             None => out,
         };
         if let Some(usage) = native_usage_body(&data) {
