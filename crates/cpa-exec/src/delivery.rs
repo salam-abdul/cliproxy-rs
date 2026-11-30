@@ -198,8 +198,10 @@ impl Shape {
     /// A delivery for `client` with the registered translator, built with this shape's
     /// options, or without a registered pair one that passes each event through (Go's
     /// `TranslateStream` fallback; [`Identity`] for OpenAI-compatible frames,
-    /// [`PassThrough`] for xAI). Devin, Kimi, Codex, Meta and Claude translate nothing
-    /// without a pair, and Devin frames events itself for an Interactions client.
+    /// [`PassThrough`] for xAI). Devin, Kimi, Codex, Meta and Claude need a pair: their
+    /// executors check for one first, and without it the stream ends with
+    /// [`Fault::Translate`] instead of passing nothing. Devin frames events itself for an
+    /// Interactions client.
     pub fn stream(self, client: Format, ctx: &ResponseCtx<'_>) -> Delivery {
         if self == Shape::InteractionsEvents && client == Format::Interactions {
             return self.stream_with_translator(client, None);
@@ -218,7 +220,7 @@ impl Shape {
             | Shape::ResponsesLines
             | Shape::CodexEvents
             | Shape::MetaLines
-            | Shape::ClaudeEvents => None,
+            | Shape::ClaudeEvents => Some(Box::new(NotRegistered)),
             Shape::OpenAIFrames => Some(Box::new(Identity)),
             Shape::XaiLines => Some(Box::new(PassThrough)),
             _ => Some(Box::new(Unregistered(options))),
@@ -864,6 +866,24 @@ impl StreamTranslator for Unregistered {
     fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
         Ok(Vec::new())
     }
+}
+
+/// The translator of a shape that needs a registered pair when none is: every event and
+/// the final flush fail, so the stream ends with an error instead of empty.
+struct NotRegistered;
+
+impl StreamTranslator for NotRegistered {
+    fn event(&mut self, _event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        Err(not_registered())
+    }
+
+    fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        Err(not_registered())
+    }
+}
+
+fn not_registered() -> cpa_translate::Error {
+    cpa_translate::Error("response translation pair is not registered".into())
 }
 
 /// Same-format passthrough when no pair is registered: one `data:` event per frame.

@@ -961,3 +961,36 @@ fn xai_without_a_pair_passes_every_line_through() {
     assert_eq!(chunks(&delivery.line(b"data: [DONE]")), [&b"data: [DONE]"[..]]);
     assert!(delivery.end(End::Clean).is_empty());
 }
+
+#[test]
+fn shapes_that_need_a_pair_fault_without_one() {
+    let missing = || {
+        Fault::Translate(cpa_translate::Error(
+            "response translation pair is not registered".into(),
+        ))
+    };
+    for shape in [
+        Shape::InteractionsEvents,
+        Shape::OpenAILines,
+        Shape::ResponsesLines,
+        Shape::CodexEvents,
+        Shape::MetaLines,
+        Shape::ClaudeEvents,
+    ] {
+        assert!(
+            cpa_translate::pair(Format::Codex, shape.upstream()).is_none(),
+            "{shape:?}"
+        );
+        let mut delivery = shape.stream(Format::Codex, &ctx());
+        assert_eq!(faults(&delivery.line(b"data: {}\n\n")), [missing()], "{shape:?} line");
+        let mut delivery = shape.stream(Format::Codex, &ctx());
+        // Devin's clean end flushes even after its `[DONE]` faulted, so it can fault twice.
+        assert_eq!(
+            faults(&delivery.end(End::Clean)).first(),
+            Some(&missing()),
+            "{shape:?} end"
+        );
+    }
+    let mut devin = Shape::InteractionsEvents.stream(Format::Interactions, &ctx());
+    assert!(faults(&devin.line(b"{}")).is_empty());
+}
