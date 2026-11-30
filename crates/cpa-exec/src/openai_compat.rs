@@ -338,23 +338,18 @@ impl OpenAICompatExecutor {
             req.usage.response_body(target, &raw);
         }
         // The compact call reads an OpenAI Responses body.
-        let shape = if target == Format::OpenAIResponse {
-            Shape::ResponsesLines
-        } else {
-            Shape::OpenAIFrames
-        };
-        let mut out = shape
-            .body(
-                req.response_format,
-                &ResponseCtx {
-                    model: &req.model,
-                    original_request: &original,
-                    translated_request: &body,
-                    portable: req.portable_output,
-                },
-                &raw,
-            )
-            .map_err(|_| crate::upstream::apply_patch_error())?;
+        let mut out = crate::delivery::body(
+            req.response_format,
+            target,
+            &ResponseCtx {
+                model: &req.model,
+                original_request: &original,
+                translated_request: &body,
+                portable: req.portable_output,
+            },
+            &raw,
+        )
+        .map_err(|_| crate::upstream::apply_patch_error())?;
         if req.response_format == Format::OpenAIResponse {
             out = payload::ensure_responses_usage_details(&out);
         }

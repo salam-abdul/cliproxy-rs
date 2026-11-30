@@ -1908,7 +1908,8 @@ pub fn jitter(wait: Duration, max: Duration) -> Duration {
 /// Go's Antigravity credits fallback (`shouldAttemptAntigravityCreditsFallback`,
 /// `tryAntigravityCreditsExecute` and its stream variant): after the last round, a
 /// Claude-model request that ended on quota or with nothing selectable is tried once
-/// more per Antigravity credential, in credits-hint order, with credits enabled.
+/// more per Antigravity credential, in credits-hint order, with credits enabled, until
+/// an attempt succeeds or must stop.
 struct Credits<'a> {
     providers: &'a [String],
     model: &'a str,
@@ -1982,8 +1983,14 @@ impl Credits<'_> {
             // ponytail: a 401 inside a credits attempt retries with the refreshed
             // credential, which no longer carries the credits flag. Carry the flag onto the
             // refreshed credential to keep the retry a credits attempt.
-            if let Attempt::Done(done) = attempt(rt, cfg, policy, call, request, usage, lease, target).await {
-                return Ok(done);
+            match attempt(rt, cfg, policy, call, request, usage, lease, target).await {
+                Attempt::Done(done) => return Ok(done),
+                // A stop ends the request, as in the normal credential loop: an invalid
+                // request or a stop rule fails the same way elsewhere, and after the
+                // upstream may have produced output another credential would run the
+                // inference again.
+                Attempt::Stop(fault) => return Err(fault.into_run_error()),
+                Attempt::Next(_) => {}
             }
         }
         Err(error)

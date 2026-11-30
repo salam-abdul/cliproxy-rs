@@ -19,10 +19,11 @@ use cpa_core::config::go_trim_space;
 use cpa_core::credential::{Credential, MetadataPatch};
 use cpa_core::exec::{ExecError, ExecRequest, ExecResponse, ExecStream, FailureScope, Operation, ResponseBody};
 use cpa_core::format::Format;
-use cpa_translate::{ResponseCtx, StreamTranslator};
+use cpa_translate::ResponseCtx;
 use futures_util::StreamExt;
 use http::HeaderMap;
 
+use crate::delivery::{Delivery, End, Fault, Shape, Step};
 use crate::gemini_stream::ClaudeInputTokens;
 use crate::openai_compat_http::{self as wire, Clients, GoHeaders};
 use crate::openai_compat_payload::{self as compat, ensure_responses_usage_details};
@@ -296,22 +297,13 @@ async fn upstream_error(upstream: wire::Upstream, capture: &wire::Capture) -> Ex
 /// `sdktranslator.TranslateNonStream(to, responseFormat)`: identity without a pair. An
 /// empty or rejected translation is the apply_patch 502.
 fn translate_non_stream(req: &ExecRequest, p: &Prepared, to: Format, data: &[u8]) -> Result<Bytes, ExecError> {
-    let out = match cpa_translate::pair(req.response_format, to) {
-        Some(pair) => (pair.non_stream)(
-            &ResponseCtx {
-                model: &req.model,
-                original_request: &p.original_payload,
-                translated_request: &p.body,
-                portable: false,
-            },
-            data,
-        )
-        .map_err(|_| apply_patch_error())?,
-        None => data.to_vec(),
+    let ctx = ResponseCtx {
+        model: &req.model,
+        original_request: &p.original_payload,
+        translated_request: &p.body,
+        portable: false,
     };
-    if out.is_empty() {
-        return Err(apply_patch_error());
-    }
+    let out = crate::delivery::body(req.response_format, to, &ctx, data).map_err(|_| apply_patch_error())?;
     Ok(Bytes::from(if req.response_format == Format::OpenAIResponse {
         ensure_responses_usage_details(&out)
     } else {
@@ -777,25 +769,11 @@ fn buffered(req: &ExecRequest, mut p: Prepared, store: &replay::Store, data: &[u
     Err(model_status_error(408, DISCONNECTED))
 }
 
-/// Same-format passthrough when no pair is registered (Go's TranslateStream returns
-/// the line).
-struct Identity;
-
-impl StreamTranslator for Identity {
-    fn event(&mut self, event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
-        Ok(vec![Bytes::copy_from_slice(event)])
-    }
-
-    fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
-        Ok(Vec::new())
-    }
-}
-
 /// The ExecuteStream goroutine: Go's line state machine (pending `event:` lines, reasoning
 /// summary normalization, namespace and alias restoration, the X Search filter), every
 /// resulting line translated for the client.
 struct Pipeline {
-    translator: Box<dyn StreamTranslator>,
+    delivery: Delivery,
     claude: ClaudeInputTokens,
     responses: bool,
     apply_patch: apply_patch::State,
@@ -816,18 +794,19 @@ struct Pipeline {
 
 impl Pipeline {
     fn new(req: &ExecRequest, p: Prepared, store: Arc<replay::Store>, capture: wire::Capture) -> Self {
-        let translator: Box<dyn StreamTranslator> = match cpa_translate::pair(req.response_format, Format::Codex) {
-            Some(pair) => (pair.stream)(&ResponseCtx {
+        // Without a registered pair the shape passes each line through.
+        let delivery = Shape::XaiLines.stream(
+            req.response_format,
+            &ResponseCtx {
                 model: &req.model,
                 original_request: &p.original_payload,
                 translated_request: &p.body,
                 portable: false,
-            }),
-            None => Box::new(Identity),
-        };
+            },
+        );
         let original = Bytes::from(p.original_payload.clone());
         Self {
-            translator,
+            delivery,
             claude: ClaudeInputTokens::new(req.source_format, Format::Codex, req.response_format, original),
             responses: req.response_format == Format::OpenAIResponse,
             apply_patch: p.apply_patch,
@@ -849,7 +828,7 @@ impl Pipeline {
     /// Ends the stream: a Responses client first gets the frame its Go framer flushes.
     fn terminal(&mut self, error: ExecError) {
         wire::publish_failure(&self.usage, &error);
-        let flushed = self.translator.flush_frames();
+        let flushed = self.delivery.flush();
         self.ready.extend(flushed.into_iter().filter(|f| !f.is_empty()).map(Ok));
         self.ready.push_back(Err(error));
         self.done = true;
@@ -858,15 +837,24 @@ impl Pipeline {
     /// `TranslateStreamWithClaudeInputTokens` for one line. `None` after a translator
     /// failure, which has ended the stream.
     fn translate(&mut self, line: &[u8]) -> Option<Vec<Bytes>> {
-        let mut out = match self.translator.event(line) {
-            Ok(out) => out,
-            Err(e) => {
-                self.terminal(model_status_error(502, e.to_string()));
-                return None;
+        let mut out = Vec::new();
+        for step in self.delivery.part(line) {
+            match step {
+                Step::Chunk(_, chunk) => out.push(chunk),
+                Step::Observe(..) => {}
+                Step::Fault(fault) => {
+                    let message = match fault {
+                        Fault::Translate(e) => e.to_string(),
+                        // The xAI shape raises no other fault for a line.
+                        fault => fault.name().to_owned(),
+                    };
+                    self.terminal(model_status_error(502, message));
+                    return None;
+                }
             }
-        };
+        }
         out.retain(|f| !f.is_empty());
-        if self.translator.tool_input_failed() {
+        if self.delivery.tool_input_failed() {
             return Some(out);
         }
         if self.responses {
@@ -909,7 +897,7 @@ impl Pipeline {
         }
         self.ready.extend(chunks.into_iter().map(Ok));
         // helps.StopApplyPatchStream: the line's frames, then the 502.
-        if self.translator.tool_input_failed() || bridge_failed {
+        if !self.delivery.close_group().is_empty() || bridge_failed {
             self.terminal(apply_patch_error());
             return false;
         }
@@ -998,12 +986,20 @@ impl Pipeline {
             return self.terminal(error);
         }
         self.done = true;
-        match self.translator.finish() {
-            Ok(out) => self.ready.extend(out.into_iter().filter(|f| !f.is_empty()).map(Ok)),
-            Err(e) => {
-                let error = model_status_error(502, e.to_string());
-                wire::publish_failure(&self.usage, &error);
-                return self.ready.push_back(Err(error));
+        for step in self.delivery.end(End::Clean) {
+            match step {
+                Step::Chunk(_, chunk) if !chunk.is_empty() => self.ready.push_back(Ok(chunk)),
+                Step::Chunk(..) | Step::Observe(..) => {}
+                Step::Fault(fault) => {
+                    let message = match fault {
+                        Fault::Translate(e) => e.to_string(),
+                        // The final flush raises no other fault.
+                        fault => fault.name().to_owned(),
+                    };
+                    let error = model_status_error(502, message);
+                    wire::publish_failure(&self.usage, &error);
+                    return self.ready.push_back(Err(error));
+                }
             }
         }
         // The goroutine's deferred `streamUsage.Publish`; a failure published first wins.

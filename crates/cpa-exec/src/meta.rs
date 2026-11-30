@@ -26,12 +26,13 @@ use cpa_core::config::go_trim_space;
 use cpa_core::credential::{Credential, MetadataPatch, Source};
 use cpa_core::exec::{ExecError, ExecRequest, ExecResponse, ExecStream, FailureScope, Operation, ResponseBody};
 use cpa_core::format::Format;
-use cpa_translate::{Pair, RequestCtx, ResponseCtx, StreamTranslator, apply_patch_responses};
+use cpa_translate::{Pair, RequestCtx, ResponseCtx, apply_patch_responses};
 use futures_util::StreamExt;
 use serde_json::Value;
 
 use crate::codex_response::OutputItems;
 use crate::codex_tokens::count_input_tokens;
+use crate::delivery::{Delivery, End, Fault, Shape, Step};
 use crate::kimi_http::{
     DeferredUsage, UsageRule, credential_headers, defer_usage, payload_rules, read_all_strict, refresh_due,
     report_model, rfc3339_local_now,
@@ -259,8 +260,7 @@ impl MetaExecutor {
             let (tapped, usage) = defer_usage(lines, &req.usage, UsageRule::MetaResponses);
             ResponseBody::Stream(stream_events(
                 tapped,
-                (prepared.response.stream)(&ctx),
-                responses_client,
+                Shape::MetaLines.stream_with_translator(req.response_format, Some((prepared.response.stream)(&ctx))),
                 prepared.apply_patch,
                 usage,
                 capture.clone(),
@@ -277,10 +277,8 @@ impl MetaExecutor {
                 source.borrow_mut().clear();
                 source.borrow_mut().extend_from_slice(event);
                 // A translator error or empty output is Go's apply_patch 502.
-                (prepared.response.non_stream)(&ctx, event)
-                    .ok()
-                    .filter(|out| !out.is_empty())
-                    .ok_or_else(crate::upstream::apply_patch_error)
+                crate::delivery::body(req.response_format, Format::Codex, &ctx, event)
+                    .map_err(|_| crate::upstream::apply_patch_error())
             })?;
             // The terminal event Go reads model and Codex usage from, once translated.
             req.usage.response_line(Format::Codex, &source.into_inner());
@@ -629,50 +627,41 @@ fn collect_completed(
 /// `response.model` to creation events, so the two edits commute.
 fn stream_events(
     upstream: ExecStream,
-    translator: Box<dyn StreamTranslator>,
-    responses_client: bool,
+    delivery: Delivery,
     bridge: apply_patch_responses::State,
     usage: DeferredUsage,
     capture: cpa_core::exec::CaptureSink,
 ) -> ExecStream {
     struct State {
         upstream: ExecStream,
-        translator: Box<dyn StreamTranslator>,
+        delivery: Delivery,
         bridge: apply_patch_responses::State,
         usage: DeferredUsage,
         capture: cpa_core::exec::CaptureSink,
         items: OutputItems,
         ready: VecDeque<Result<Bytes, ExecError>>,
         done: bool,
-        responses_client: bool,
     }
     use crate::upstream::apply_patch_error as bridge_error;
     impl State {
         /// Translates bridge output lines; false when a translator error ended the stream.
         fn translate_all(&mut self, lines: Vec<Vec<u8>>) -> bool {
             for line in lines {
-                // Bridge frames end in a blank line; Go hands the translator the whole
-                // chunk, which it trims, and a Responses route's framer ends the frame at
-                // that blank line.
-                let complete = line.ends_with(b"\n\n");
-                let line = line.strip_suffix(b"\n\n").unwrap_or(&line);
-                let line = if self.responses_client {
-                    ensure_responses_usage_details(line)
-                } else {
-                    line.to_vec()
-                };
-                match self.translator.event(&line) {
-                    Ok(mut frames) => {
-                        if complete && self.responses_client {
-                            frames.extend(self.translator.flush_frames());
+                for step in self.delivery.part(&line) {
+                    match step {
+                        Step::Chunk(_, frame) if !frame.is_empty() => self.ready.push_back(Ok(frame)),
+                        Step::Chunk(..) | Step::Observe(..) => {}
+                        Step::Fault(fault) => {
+                            self.done = true;
+                            let message = match fault {
+                                Fault::Translate(error) => error.0,
+                                // The Meta shape raises no other fault for a line.
+                                fault => fault.name().to_owned(),
+                            };
+                            self.ready
+                                .push_back(Err(ExecError::local(502, FailureScope::Request, message)));
+                            return false;
                         }
-                        self.ready.extend(frames.into_iter().filter(|f| !f.is_empty()).map(Ok));
-                    }
-                    Err(error) => {
-                        self.done = true;
-                        self.ready
-                            .push_back(Err(ExecError::local(502, FailureScope::Request, error.0)));
-                        return false;
                     }
                 }
             }
@@ -688,7 +677,7 @@ fn stream_events(
             }
             // StopApplyPatchStream: the rejected call's frames, then a 502. Go's Meta loop
             // does not finalize tool input at EOF.
-            if self.translator.tool_input_failed() || bridge_failed.is_some() {
+            if !self.delivery.close_group().is_empty() || bridge_failed.is_some() {
                 self.fail(bridge_error());
             }
         }
@@ -697,7 +686,7 @@ fn stream_events(
         /// flushes the frame it is still joining (other routes hold nothing back).
         fn fail(&mut self, error: ExecError) {
             self.done = true;
-            let flushed = self.translator.flush_frames();
+            let flushed = self.delivery.flush();
             self.ready.extend(flushed.into_iter().filter(|f| !f.is_empty()).map(Ok));
             self.ready.push_back(Err(error));
         }
@@ -737,12 +726,20 @@ fn stream_events(
             if let Some(error) = scan_error {
                 return self.fail(error);
             }
-            match self.translator.finish() {
-                Ok(frames) => self.ready.extend(frames.into_iter().filter(|f| !f.is_empty()).map(Ok)),
-                Err(error) => {
-                    self.ready
-                        .push_back(Err(ExecError::local(502, FailureScope::Request, error.0)));
-                    return;
+            for step in self.delivery.end(End::Clean) {
+                match step {
+                    Step::Chunk(_, frame) if !frame.is_empty() => self.ready.push_back(Ok(frame)),
+                    Step::Chunk(..) | Step::Observe(..) => {}
+                    Step::Fault(fault) => {
+                        let message = match fault {
+                            Fault::Translate(error) => error.0,
+                            // The final flush raises no other fault.
+                            fault => fault.name().to_owned(),
+                        };
+                        self.ready
+                            .push_back(Err(ExecError::local(502, FailureScope::Request, message)));
+                        return;
+                    }
                 }
             }
             self.usage.commit();
@@ -751,14 +748,13 @@ fn stream_events(
     futures_util::stream::unfold(
         State {
             upstream,
-            translator,
+            delivery,
             bridge,
             usage,
             capture,
             items: OutputItems::default(),
             ready: VecDeque::new(),
             done: false,
-            responses_client,
         },
         |mut st| async move {
             loop {

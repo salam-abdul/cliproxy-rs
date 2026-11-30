@@ -947,8 +947,7 @@ async fn apply_patch_failures_end_meta_streams_like_go() {
         let inactive = cpa_translate::apply_patch_responses::State::new(Format::OpenAIResponse, b"{}", b"{}");
         let out: Vec<String> = stream_events(
             upstream,
-            translator,
-            false,
+            crate::delivery::Shape::MetaLines.stream_with_translator(Format::OpenAI, Some(translator)),
             inactive,
             Default::default(),
             Default::default(),

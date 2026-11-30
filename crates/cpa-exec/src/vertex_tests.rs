@@ -656,3 +656,29 @@ async fn alt_is_escaped_into_the_upstream_query() {
     let line = sent.lines().next().unwrap();
     assert!(line.contains(":generateContent?$alt=json%26key%3Dx%23frag "), "{line}");
 }
+
+/// `-vertex-import` leaves the service account's private key readable by the owner
+/// only, also when it replaces an earlier import whose file others could read.
+#[cfg(unix)]
+#[test]
+fn vertex_import_writes_a_private_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let case = fixture()["import"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["imported"].is_string())
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("cpa-vertex-import-private-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = dir.join("key.json");
+    std::fs::write(&key, case["input"].as_str().unwrap()).unwrap();
+    let import = || vertex_auth::import(&dir.join("auths"), key.to_str().unwrap(), "").unwrap();
+    let path = import();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(import(), path);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "{}", path.display());
+    let _ = std::fs::remove_dir_all(&dir);
+}

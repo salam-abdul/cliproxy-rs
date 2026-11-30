@@ -5,9 +5,10 @@ use std::collections::VecDeque;
 use bytes::{Bytes, BytesMut};
 use cpa_core::exec::{ExecError, ExecRequest, ExecResponse, ExecStream, FailureScope, Operation, ResponseBody};
 use cpa_core::format::Format;
-use cpa_translate::{Pair, RequestCtx, ResponseCtx, StreamTranslator};
+use cpa_translate::{Pair, RequestCtx, ResponseCtx};
 use futures_util::StreamExt;
 
+use crate::delivery::{Delivery, End, Fault, Shape, Step};
 use crate::openai_compat_payload::ensure_responses_usage_details;
 
 /// `TranslateRequestWithAPIKeyModelCompatibilityForExecutor` to Claude for `model` (the
@@ -103,7 +104,7 @@ async fn transform(
         match body {
             ResponseBody::Stream(stream) => Ok(ResponseBody::Stream(streaming(
                 stream,
-                (pair.stream)(&context),
+                Shape::ClaudeEvents.stream_with_translator(req.response_format, Some((pair.stream)(&context))),
                 responses,
                 req.usage.clone(),
             ))),
@@ -164,13 +165,13 @@ fn publish_apply_patch_failure(usage: &cpa_core::exec::UsageSink) {
 /// failures keep the stream usage seen so far.
 fn streaming(
     upstream: ExecStream,
-    translator: Box<dyn StreamTranslator>,
+    delivery: Delivery,
     responses: bool,
     usage: cpa_core::exec::UsageSink,
 ) -> ExecStream {
     struct State {
         upstream: ExecStream,
-        translator: Box<dyn StreamTranslator>,
+        delivery: Delivery,
         responses: bool,
         usage: cpa_core::exec::UsageSink,
         ready: VecDeque<Bytes>,
@@ -178,48 +179,71 @@ fn streaming(
         done: bool,
     }
     impl State {
-        fn emit(&mut self, events: Vec<Bytes>) {
-            let usage = self.responses && !self.translator.tool_input_failed();
-            self.ready.extend(events.into_iter().map(|e| {
-                if usage {
-                    Bytes::from(ensure_responses_usage_details(&e))
-                } else {
-                    e
+        /// The steps' chunks, then their fault, if any.
+        fn emit(&mut self, steps: Vec<Step>) -> Option<Fault> {
+            let usage = self.responses && !self.delivery.tool_input_failed();
+            let mut fault = None;
+            for step in steps {
+                match step {
+                    Step::Chunk(_, e) => self.ready.push_back(if usage {
+                        Bytes::from(ensure_responses_usage_details(&e))
+                    } else {
+                        e
+                    }),
+                    Step::Observe(..) => {}
+                    Step::Fault(f) => fault = Some(f),
                 }
-            }));
+            }
+            fault
         }
 
         /// Ends the stream with `error`, after the Responses frame still being joined
         /// (Go's responsesSSEFramer.Flush).
         fn fail(&mut self, error: ExecError) {
-            let pending = self.translator.flush_frames();
+            let pending = self.delivery.flush();
             self.ready.extend(pending);
             self.error = Some(error);
             self.done = true;
         }
 
+        /// One upstream event: its frames, then a rejected apply_patch ends the stream
+        /// without the pending frame, and a translator error after it.
+        fn event(&mut self, event: &[u8]) {
+            let steps = self.delivery.line(event);
+            match self.emit(steps) {
+                None => {}
+                Some(Fault::Translate(e)) => self.fail(stream_error(e)),
+                Some(_) => {
+                    publish_apply_patch_failure(&self.usage);
+                    self.error = Some(crate::upstream::apply_patch_error());
+                    self.done = true;
+                }
+            }
+        }
+
         /// The transport ended: `None` cleanly, else with its error.
         fn end(&mut self, transport: Option<ExecError>) {
             self.done = true;
-            let finalized = self.translator.finalize_tool_input();
-            self.emit(finalized);
-            if self.translator.tool_input_failed() {
-                publish_apply_patch_failure(&self.usage);
-                return self.fail(crate::upstream::apply_patch_error());
-            }
-            if let Some(error) = transport {
-                return self.fail(error);
-            }
-            match self.translator.finish() {
-                Ok(events) => self.emit(events),
-                Err(e) => self.fail(stream_error(e)),
+            let end = if transport.is_some() { End::Broken } else { End::Clean };
+            let steps = self.delivery.end(end);
+            match self.emit(steps) {
+                Some(Fault::Translate(e)) => self.fail(stream_error(e)),
+                Some(_) => {
+                    publish_apply_patch_failure(&self.usage);
+                    self.fail(crate::upstream::apply_patch_error());
+                }
+                None => {
+                    if let Some(error) = transport {
+                        self.fail(error);
+                    }
+                }
             }
         }
     }
     futures_util::stream::unfold(
         State {
             upstream,
-            translator,
+            delivery,
             responses,
             usage,
             ready: VecDeque::new(),
@@ -238,17 +262,7 @@ fn streaming(
                     return None;
                 }
                 match state.upstream.next().await {
-                    Some(Ok(event)) => match state.translator.event(&event) {
-                        Ok(events) => {
-                            state.emit(events);
-                            if state.translator.tool_input_failed() {
-                                publish_apply_patch_failure(&state.usage);
-                                state.error = Some(crate::upstream::apply_patch_error());
-                                state.done = true;
-                            }
-                        }
-                        Err(e) => state.fail(stream_error(e)),
-                    },
+                    Some(Ok(event)) => state.event(&event),
                     Some(Err(error)) => state.end(Some(error)),
                     None => state.end(None),
                 }
@@ -272,6 +286,7 @@ fn error(error: cpa_translate::Error) -> ExecError {
 mod tests {
     use super::*;
     use cpa_core::exec::Caller;
+    use cpa_translate::StreamTranslator;
 
     fn req(stream: bool, operation: Operation) -> ExecRequest {
         ExecRequest {
@@ -338,6 +353,9 @@ mod tests {
     fn stream(items: &[&'static [u8]]) -> ExecStream {
         futures_util::stream::iter(items.iter().map(|v| Ok(Bytes::from_static(v))).collect::<Vec<_>>()).boxed()
     }
+    fn claude(translator: Box<dyn StreamTranslator>) -> Delivery {
+        Shape::ClaudeEvents.stream_with_translator(Format::OpenAI, Some(translator))
+    }
     async fn buffered(body: ResponseBody) -> Bytes {
         match body {
             ResponseBody::Buffered(bytes) => bytes,
@@ -384,7 +402,7 @@ mod tests {
         let result: Vec<_> = result.map(Result::unwrap).collect().await;
         assert_eq!(result, ["first", "one", "finished"]);
         let pending = stream(&[b"bad"]).chain(futures_util::stream::pending()).boxed();
-        let result: Vec<_> = streaming(pending, Box::new(Translator), false, Default::default())
+        let result: Vec<_> = streaming(pending, claude(Box::new(Translator)), false, Default::default())
             .collect()
             .await;
         assert_eq!(
@@ -422,7 +440,7 @@ mod tests {
         ])
         .chain(futures_util::stream::pending())
         .boxed();
-        let result: Vec<_> = streaming(failing, Box::<Framer>::default(), false, Default::default())
+        let result: Vec<_> = streaming(failing, claude(Box::<Framer>::default()), false, Default::default())
             .collect()
             .await;
         assert_eq!(result.len(), 2);
@@ -431,7 +449,7 @@ mod tests {
         // A translator error flushes the same way.
         let result: Vec<_> = streaming(
             stream(&[b"frame", b"bad"]),
-            Box::<Framer>::default(),
+            claude(Box::<Framer>::default()),
             false,
             Default::default(),
         )
@@ -459,6 +477,36 @@ mod tests {
         fn tool_input_failed(&self) -> bool {
             self.0
         }
+    }
+
+    /// Go's StopApplyPatchStream on the Claude stream writes the rejected event's frames
+    /// and the 502 without flushing the Responses frame still being joined.
+    #[tokio::test]
+    async fn a_tool_rejection_is_not_flushed() {
+        #[derive(Default)]
+        struct Holding(PatchFail);
+        impl StreamTranslator for Holding {
+            fn event(&mut self, event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
+                self.0.event(event)
+            }
+            fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
+                self.0.finish()
+            }
+            fn tool_input_failed(&self) -> bool {
+                self.0.tool_input_failed()
+            }
+            fn flush_frames(&mut self) -> Vec<Bytes> {
+                vec![Bytes::from_static(b"held")]
+            }
+        }
+        let (_, usage) = Failures::sink();
+        let pending = stream(&[b"patch"]).chain(futures_util::stream::pending()).boxed();
+        let result: Vec<_> = streaming(pending, claude(Box::<Holding>::default()), false, usage)
+            .collect()
+            .await;
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].as_ref().unwrap(), "patch");
+        assert_eq!(result[1].as_ref().unwrap_err().status, 502);
     }
 
     /// Counts `UsageObserver::publish_failure` reports, checking Go's status and body.
@@ -491,7 +539,7 @@ mod tests {
     async fn apply_patch_and_translator_stream_failures_are_request_scoped() {
         let (failures, usage) = Failures::sink();
         let pending = stream(&[b"patch"]).chain(futures_util::stream::pending()).boxed();
-        let result: Vec<_> = streaming(pending, Box::<PatchFail>::default(), false, usage)
+        let result: Vec<_> = streaming(pending, claude(Box::<PatchFail>::default()), false, usage)
             .collect()
             .await;
         assert_eq!(result.len(), 2, "the failing event's frames, then the error");
@@ -501,7 +549,7 @@ mod tests {
         assert_eq!(error.scope, FailureScope::Request);
         assert_eq!(failures.count(), 1);
         let (failures, usage) = Failures::sink();
-        let result: Vec<_> = streaming(stream(&[b"bad"]), Box::<PatchFail>::default(), false, usage)
+        let result: Vec<_> = streaming(stream(&[b"bad"]), claude(Box::<PatchFail>::default()), false, usage)
             .collect()
             .await;
         assert_eq!(result[0].as_ref().unwrap_err().scope, FailureScope::Request);
@@ -512,7 +560,7 @@ mod tests {
             Err(ExecError::local(502, FailureScope::Transport, "upstream reset")),
         ])
         .boxed();
-        let result: Vec<_> = streaming(reset, Box::<PatchFail>::default(), false, usage)
+        let result: Vec<_> = streaming(reset, claude(Box::<PatchFail>::default()), false, usage)
             .collect()
             .await;
         assert_eq!(result[1].as_ref().unwrap_err().scope, FailureScope::Transport);
@@ -546,7 +594,7 @@ mod tests {
             Err(ExecError::local(502, FailureScope::Transport, "upstream reset")),
         ])
         .boxed();
-        let result: Vec<_> = streaming(reset, Box::<FailsAtEnd>::default(), false, usage)
+        let result: Vec<_> = streaming(reset, claude(Box::<FailsAtEnd>::default()), false, usage)
             .collect()
             .await;
         assert_eq!(result.len(), 3);
