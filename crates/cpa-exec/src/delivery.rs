@@ -231,11 +231,12 @@ impl Shape {
             shape: self,
             client,
             translator,
-            saw_finish: false,
-            frame: Vec::new(),
-            event: String::new(),
-            data: Vec::new(),
-            seen_done: false,
+            state: match self {
+                Shape::GeminiPayloads | Shape::GeminiRawLines => ShapeState::Finish(false),
+                Shape::InteractionsLines => ShapeState::Frame(Vec::new()),
+                Shape::OpenAIFrames => ShapeState::OpenAI(OpenAIFrames::default()),
+                _ => ShapeState::None,
+            },
         }
     }
 }
@@ -259,17 +260,30 @@ pub struct Delivery {
     shape: Shape,
     client: Format,
     translator: Option<Box<dyn StreamTranslator>>,
+    state: ShapeState,
+}
+
+/// Stream state that only some shapes keep; the shape picks its variant.
+enum ShapeState {
+    None,
     /// Gemini and Vertex: a line carried a finish signal (`geminiStreamHasFinishSignal`).
-    /// OpenAI frames: a choice carried a `finish_reason`.
-    saw_finish: bool,
+    Finish(bool),
     /// Interactions lines: Go's frame, whose payload each blank line and the end hand to
     /// the usage reporter (emitFrame's observation).
-    frame: Vec<u8>,
-    /// OpenAI frames: the pending frame's event name and data lines.
+    Frame(Vec<u8>),
+    OpenAI(OpenAIFrames),
+}
+
+/// The OpenAI-compatible frame loop's state.
+#[derive(Default)]
+struct OpenAIFrames {
+    /// The pending frame's event name and data lines.
     event: String,
     data: Vec<Vec<u8>>,
-    /// OpenAI frames: a `[DONE]` frame went through the translator, which ends the
-    /// stream (see [`Delivery::ended`]).
+    /// A choice carried a `finish_reason`.
+    saw_finish: bool,
+    /// A `[DONE]` frame went through the translator, which ends the stream (see
+    /// [`Delivery::ended`]).
     seen_done: bool,
 }
 
@@ -280,7 +294,7 @@ impl Delivery {
         let mut steps = Vec::new();
         match self.shape {
             Shape::GeminiPayloads => {
-                self.saw_finish |= crate::gemini::gemini_stream_has_finish_signal(input);
+                self.note_finish(input);
                 let filtered = crate::gemini_stream::filter_sse_usage_metadata(input);
                 // Go observes the response model on the raw line and usage on the
                 // filtered payload; the filter only drops non-terminal usageMetadata,
@@ -293,7 +307,7 @@ impl Delivery {
             Shape::GeminiRawLines => {
                 // Go's reporter sees each raw line (model and usage, unfiltered).
                 steps.push(Step::Observe(Observed::Line, Bytes::copy_from_slice(input)));
-                self.saw_finish |= crate::gemini::gemini_stream_has_finish_signal(input);
+                self.note_finish(input);
                 self.translate(&line_event(input), Source::Event, &mut steps);
             }
             Shape::AntigravityPayloads => self.antigravity_payload(input, &mut steps),
@@ -309,11 +323,11 @@ impl Delivery {
             Shape::InteractionsLines => {
                 if input.trim_ascii().is_empty() {
                     self.report_frame(&mut steps);
-                } else {
-                    if !self.frame.is_empty() {
-                        self.frame.push(b'\n');
+                } else if let ShapeState::Frame(frame) = &mut self.state {
+                    if !frame.is_empty() {
+                        frame.push(b'\n');
                     }
-                    self.frame.extend_from_slice(input);
+                    frame.extend_from_slice(input);
                 }
                 self.translate(&line_event(input), Source::Event, &mut steps);
             }
@@ -396,7 +410,7 @@ impl Delivery {
     /// True once the shape ended the stream itself (an OpenAI-compatible `[DONE]` frame).
     /// The caller stops reading and runs [`Delivery::end`] with [`End::Clean`].
     pub fn ended(&self) -> bool {
-        self.seen_done
+        matches!(&self.state, ShapeState::OpenAI(frames) if frames.seen_done)
     }
 
     /// [`Shape::GeminiWholeFrames`]: a whole relay HTTP response, then the clean end.
@@ -443,7 +457,7 @@ impl Delivery {
                 self.finalize(&mut steps);
             }
             (Shape::GeminiPayloads | Shape::GeminiRawLines, End::Clean) => {
-                if self.client == Format::Claude && !self.saw_finish {
+                if self.client == Format::Claude && !self.saw_finish() {
                     if !self.finalize(&mut steps) {
                         steps.push(Step::Fault(Fault::MissingFinish));
                     }
@@ -545,10 +559,15 @@ impl Delivery {
         let line = go_trim_space(input);
         if line.is_empty() {
             self.openai_frame(steps);
-        } else if let Some(rest) = line.strip_prefix(b"data:") {
-            self.data.push(go_trim_space(rest).to_vec());
+            return;
+        }
+        let ShapeState::OpenAI(frames) = &mut self.state else {
+            return;
+        };
+        if let Some(rest) = line.strip_prefix(b"data:") {
+            frames.data.push(go_trim_space(rest).to_vec());
         } else if let Some(rest) = line.strip_prefix(b"event:") {
-            self.event = String::from_utf8_lossy(go_trim_space(rest)).into_owned();
+            frames.event = String::from_utf8_lossy(go_trim_space(rest)).into_owned();
         } else if line.starts_with(b"{") || line.starts_with(b"[") {
             steps.push(Step::Fault(Fault::UpstreamError {
                 status: 502,
@@ -560,8 +579,11 @@ impl Delivery {
     /// `processFrame`: the pending OpenAI-compatible frame; true once the stream must
     /// stop.
     fn openai_frame(&mut self, steps: &mut Vec<Step>) -> bool {
-        let event = std::mem::take(&mut self.event);
-        let data = std::mem::take(&mut self.data);
+        let ShapeState::OpenAI(frames) = &mut self.state else {
+            return false;
+        };
+        let event = std::mem::take(&mut frames.event);
+        let data = std::mem::take(&mut frames.data);
         let mut fault = |fault| {
             steps.push(Step::Fault(fault));
             true
@@ -590,7 +612,7 @@ impl Delivery {
                     payload: Bytes::copy_from_slice(payload),
                 });
             }
-            self.saw_finish |= gj::get(payload, "choices")
+            frames.saw_finish |= gj::get(payload, "choices")
                 .array()
                 .iter()
                 .any(|choice| !go_trim_space(&choice.get("finish_reason").bytes()).is_empty());
@@ -599,22 +621,26 @@ impl Delivery {
         if self.translate(&[&b"data: "[..], payload, b"\n\n"].concat(), source, steps) {
             return true;
         }
-        if done {
-            self.seen_done = true;
+        if done && let ShapeState::OpenAI(frames) = &mut self.state {
+            frames.seen_done = true;
         }
         false
     }
 
     /// The OpenAI-compatible clean end (see [`Delivery::end`]).
     fn openai_end(&mut self, steps: &mut Vec<Step>) {
-        if !self.seen_done && !self.data.is_empty() && self.openai_frame(steps) {
+        let (seen_done, pending) = match &self.state {
+            ShapeState::OpenAI(frames) => (frames.seen_done, !frames.data.is_empty()),
+            _ => (false, false),
+        };
+        if !seen_done && pending && self.openai_frame(steps) {
             return;
         }
         if self.finalize(steps) {
             return;
         }
-        if !self.seen_done {
-            if self.client == Format::OpenAIResponse || (self.client == Format::Claude && !self.saw_finish) {
+        if !seen_done {
+            if self.client == Format::OpenAIResponse || (self.client == Format::Claude && !self.saw_finish()) {
                 steps.push(Step::Fault(Fault::MissingFinish));
                 return;
             }
@@ -627,10 +653,30 @@ impl Delivery {
 
     /// emitFrame's `ObserveResponseModel(payload)` and `ParseInteractionsStreamUsage`.
     fn report_frame(&mut self, steps: &mut Vec<Step>) {
-        let payload = cpa_translate::stream::interactions_frame_payload(&self.frame);
-        self.frame.clear();
+        let ShapeState::Frame(frame) = &mut self.state else {
+            return;
+        };
+        let payload = cpa_translate::stream::interactions_frame_payload(frame);
+        frame.clear();
         if !payload.is_empty() {
             steps.push(Step::Observe(Observed::Line, Bytes::from(payload)));
+        }
+    }
+
+    /// Gemini and Vertex: records a line's finish signal.
+    fn note_finish(&mut self, line: &[u8]) {
+        if let ShapeState::Finish(seen) = &mut self.state {
+            *seen |= crate::gemini::gemini_stream_has_finish_signal(line);
+        }
+    }
+
+    /// Whether the upstream signalled its finish: a Gemini finish signal or an
+    /// OpenAI-compatible `finish_reason`.
+    fn saw_finish(&self) -> bool {
+        match &self.state {
+            ShapeState::Finish(seen) => *seen,
+            ShapeState::OpenAI(frames) => frames.saw_finish,
+            ShapeState::None | ShapeState::Frame(_) => false,
         }
     }
 
