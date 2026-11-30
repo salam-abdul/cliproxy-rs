@@ -41,11 +41,11 @@ pub enum Shape {
     /// trimmed payload as one `data: <payload>\n\n` event, with Go's frame checks.
     OpenAIFrames,
     /// `kimi.rs` chat completions: each non-empty scanned line, one trailing blank line
-    /// stripped. The goldens also run it for Claude and Responses clients, which Kimi
-    /// chat never serves.
+    /// stripped.
     OpenAILines,
     /// `kimi.rs` native Responses translated for another client: each non-empty scanned
-    /// line, one trailing blank line stripped.
+    /// line, one trailing blank line stripped. Its non-stream step also serves the
+    /// OpenAI-compatible compact call, whose body is OpenAI Responses.
     ResponsesLines,
 }
 
@@ -210,7 +210,6 @@ impl Shape {
             event: String::new(),
             data: Vec::new(),
             seen_done: false,
-            ended: false,
         }
     }
 
@@ -243,10 +242,9 @@ pub struct Delivery {
     /// OpenAI frames: the pending frame's event name and data lines.
     event: String,
     data: Vec<Vec<u8>>,
-    /// OpenAI frames: a `[DONE]` frame went through the translator.
+    /// OpenAI frames: a `[DONE]` frame went through the translator, which ends the
+    /// stream (see [`Delivery::ended`]).
     seen_done: bool,
-    /// The shape ended the stream itself (see [`Delivery::ended`]).
-    ended: bool,
 }
 
 impl Delivery {
@@ -318,7 +316,7 @@ impl Delivery {
     /// True once the shape ended the stream itself (an OpenAI-compatible `[DONE]` frame).
     /// The caller stops reading and runs [`Delivery::end`] with [`End::Clean`].
     pub fn ended(&self) -> bool {
-        self.ended
+        self.seen_done
     }
 
     /// [`Shape::GeminiWholeFrames`]: a whole relay HTTP response, then the clean end.
@@ -349,11 +347,11 @@ impl Delivery {
     /// was seen, then finalizes; without `[DONE]`, a Responses client, or a Claude client
     /// whose stream carried no `finish_reason`, gets [`Fault::MissingFinish`] and every
     /// other client a synthetic `data: [DONE]`; then the final flush. Kimi chat lines: a
-    /// clean end finalizes, then sends `[DONE]` and the final flush. Kimi Responses lines:
-    /// a clean end is only the final flush. Neither checks tool input after the synthetic
-    /// `[DONE]` or the final flush, and their finalization fails with
-    /// [`Fault::FinalizeApplyPatch`]. A broken end only finalizes (Kimi Responses: does
-    /// nothing).
+    /// clean end finalizes, then sends `[DONE]` and the final flush. Both shapes' broken
+    /// end only finalizes, their finalization fails with [`Fault::FinalizeApplyPatch`],
+    /// and neither checks tool input after the synthetic `[DONE]` or the final flush.
+    /// Kimi Responses lines: a clean end is only the final flush, and a broken end does
+    /// nothing.
     pub fn end(&mut self, end: End) -> Vec<Step> {
         let mut steps = Vec::new();
         match (self.shape, end) {
@@ -513,7 +511,6 @@ impl Delivery {
         }
         if done {
             self.seen_done = true;
-            self.ended = true;
         }
         false
     }
@@ -576,7 +573,7 @@ impl Delivery {
         let chunks = translator.finalize_tool_input();
         steps.extend(chunks.into_iter().map(|chunk| Step::Chunk(Source::Finalize, chunk)));
         match self.shape {
-            Shape::OpenAIFrames | Shape::OpenAILines | Shape::ResponsesLines => {
+            Shape::OpenAIFrames | Shape::OpenAILines => {
                 let failed = translator.tool_input_failed();
                 if failed {
                     steps.push(Step::Fault(Fault::FinalizeApplyPatch));
