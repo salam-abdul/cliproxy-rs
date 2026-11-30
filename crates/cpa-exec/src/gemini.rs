@@ -384,8 +384,7 @@ pub(crate) fn translate_non_stream(
     data: &[u8],
 ) -> Result<Bytes, ExecError> {
     let response = req.response_format;
-    let mut out = shape
-        .body(response, &response_ctx(req, translated), data)
+    let mut out = crate::delivery::body(response, shape.upstream(), &response_ctx(req, translated), data)
         .map_err(|_| crate::upstream::apply_patch_error())?;
     if response == Format::OpenAIResponse {
         out = crate::openai_compat_payload::ensure_responses_usage_details(&out);

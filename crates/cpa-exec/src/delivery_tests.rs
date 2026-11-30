@@ -22,7 +22,7 @@ fn ctx() -> ResponseCtx<'static> {
 #[test]
 fn body_without_a_pair_passes_the_body_through() {
     assert!(cpa_translate::pair(Format::Codex, Format::Gemini).is_none());
-    let body = Shape::GeminiPayloads.body(Format::Codex, &ctx(), br#"{"a":1}"#);
+    let body = super::body(Format::Codex, Format::Gemini, &ctx(), br#"{"a":1}"#);
     assert_eq!(body, Ok(br#"{"a":1}"#.to_vec()));
 }
 
@@ -32,8 +32,16 @@ fn body_matches_the_registered_transform() {
     let expected = (pair.non_stream)(&ctx(), GEMINI_TEXT).unwrap();
     assert!(!expected.is_empty());
     assert_eq!(
-        Shape::GeminiPayloads.body(Format::OpenAI, &ctx(), GEMINI_TEXT),
+        super::body(Format::OpenAI, Format::Gemini, &ctx(), GEMINI_TEXT),
         Ok(expected)
+    );
+}
+
+#[test]
+fn body_rejects_empty_output() {
+    assert_eq!(
+        super::body(Format::Codex, Format::Gemini, &ctx(), b""),
+        Err(Fault::ApplyPatch)
     );
 }
 

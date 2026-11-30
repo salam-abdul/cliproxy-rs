@@ -281,7 +281,9 @@ fn translations_match_their_goldens() {
     let mut failures = missing_inputs();
     for client in sorted_formats() {
         for upstream in sorted_formats() {
-            let Some(p) = pair(client, upstream) else { continue };
+            if pair(client, upstream).is_none() {
+                continue;
+            }
             for &family in Family::for_upstream(upstream) {
                 let dir = pair_dir(client, upstream, family);
                 let model = deliver::model_for(upstream, family);
@@ -330,42 +332,17 @@ fn translations_match_their_goldens() {
                             translated_request: &raw_buffered,
                             portable: false,
                         };
-                        let outs: Vec<(Option<Shape>, Vec<u8>)> = if shapes.is_empty() {
-                            vec![(
-                                None,
-                                twice(&format!("{label}.response"), &mut failures, || {
-                                    shown((p.non_stream)(&ctx, &body))
-                                }),
-                            )]
-                        } else {
-                            shapes
-                                .iter()
-                                .map(|&shape| {
-                                    let out =
-                                        twice(&format!("{label}.response@{}", shape.name()), &mut failures, || {
-                                            shape
-                                                .body(client, &ctx, &body)
-                                                .unwrap_or_else(|fault| shown_fault(&fault))
-                                        });
-                                    (Some(shape), out)
-                                })
-                                .collect()
-                        };
-                        for (_, out) in &outs {
-                            failures.extend(expect::check(
-                                &dir,
-                                scenario,
-                                Kind::Response,
-                                &facts(client, Kind::Response, out),
-                            ));
-                        }
-                        match outs[0].0 {
-                            None => goldens.check(&format!("{label}.response.json"), &outs[0].1),
-                            Some(_) => {
-                                let outs: Vec<_> = outs.into_iter().map(|(s, o)| (s.unwrap(), o)).collect();
-                                check_shapes(&mut goldens, &format!("{label}.response"), "json", &outs);
-                            }
-                        }
+                        let out = twice(&format!("{label}.response"), &mut failures, || {
+                            cpa_exec::delivery::body(client, upstream, &ctx, &body)
+                                .unwrap_or_else(|fault| shown_fault(&fault))
+                        });
+                        failures.extend(expect::check(
+                            &dir,
+                            scenario,
+                            Kind::Response,
+                            &facts(client, Kind::Response, &out),
+                        ));
+                        goldens.check(&format!("{label}.response.json"), &out);
                     }
                     if let Some(sse) = &sse {
                         let ctx = ResponseCtx {

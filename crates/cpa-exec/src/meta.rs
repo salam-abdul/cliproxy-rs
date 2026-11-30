@@ -277,10 +277,8 @@ impl MetaExecutor {
                 source.borrow_mut().clear();
                 source.borrow_mut().extend_from_slice(event);
                 // A translator error or empty output is Go's apply_patch 502.
-                (prepared.response.non_stream)(&ctx, event)
-                    .ok()
-                    .filter(|out| !out.is_empty())
-                    .ok_or_else(crate::upstream::apply_patch_error)
+                crate::delivery::body(req.response_format, Format::Codex, &ctx, event)
+                    .map_err(|_| crate::upstream::apply_patch_error())
             })?;
             // The terminal event Go reads model and Codex usage from, once translated.
             req.usage.response_line(Format::Codex, &source.into_inner());

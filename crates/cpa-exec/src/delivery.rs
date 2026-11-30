@@ -212,20 +212,20 @@ impl Shape {
             seen_done: false,
         }
     }
+}
 
-    /// The non-stream translation: the registered transform, or the body itself when
-    /// none is registered. A failed or empty translation is [`Fault::ApplyPatch`] (Go's
-    /// empty-output check).
-    pub fn body(self, client: Format, ctx: &ResponseCtx<'_>, data: &[u8]) -> Result<Vec<u8>, Fault> {
-        let out = match cpa_translate::pair(client, self.upstream()) {
-            Some(pair) => (pair.non_stream)(ctx, data).map_err(|_| Fault::ApplyPatch)?,
-            None => data.to_vec(),
-        };
-        if out.is_empty() {
-            return Err(Fault::ApplyPatch);
-        }
-        Ok(out)
+/// The non-stream translation of an `upstream` body for `client`: the registered
+/// transform, or the body itself when none is registered. A failed or empty translation
+/// is [`Fault::ApplyPatch`] (Go's empty-output check).
+pub fn body(client: Format, upstream: Format, ctx: &ResponseCtx<'_>, data: &[u8]) -> Result<Vec<u8>, Fault> {
+    let out = match cpa_translate::pair(client, upstream) {
+        Some(pair) => (pair.non_stream)(ctx, data).map_err(|_| Fault::ApplyPatch)?,
+        None => data.to_vec(),
+    };
+    if out.is_empty() {
+        return Err(Fault::ApplyPatch);
     }
+    Ok(out)
 }
 
 /// The translator and per-stream state of one shape.

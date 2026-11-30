@@ -296,22 +296,13 @@ async fn upstream_error(upstream: wire::Upstream, capture: &wire::Capture) -> Ex
 /// `sdktranslator.TranslateNonStream(to, responseFormat)`: identity without a pair. An
 /// empty or rejected translation is the apply_patch 502.
 fn translate_non_stream(req: &ExecRequest, p: &Prepared, to: Format, data: &[u8]) -> Result<Bytes, ExecError> {
-    let out = match cpa_translate::pair(req.response_format, to) {
-        Some(pair) => (pair.non_stream)(
-            &ResponseCtx {
-                model: &req.model,
-                original_request: &p.original_payload,
-                translated_request: &p.body,
-                portable: false,
-            },
-            data,
-        )
-        .map_err(|_| apply_patch_error())?,
-        None => data.to_vec(),
+    let ctx = ResponseCtx {
+        model: &req.model,
+        original_request: &p.original_payload,
+        translated_request: &p.body,
+        portable: false,
     };
-    if out.is_empty() {
-        return Err(apply_patch_error());
-    }
+    let out = crate::delivery::body(req.response_format, to, &ctx, data).map_err(|_| apply_patch_error())?;
     Ok(Bytes::from(if req.response_format == Format::OpenAIResponse {
         ensure_responses_usage_details(&out)
     } else {

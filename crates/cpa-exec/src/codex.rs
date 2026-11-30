@@ -878,21 +878,14 @@ fn non_stream_output(
     completed: &str,
     upstream: Format,
 ) -> Result<Bytes, ExecError> {
-    let out = match cpa_translate::pair(req.response_format, upstream) {
-        Some(pair) => {
-            let ctx = cpa_translate::ResponseCtx {
-                model: &req.model,
-                original_request: &req.original_body,
-                translated_request: translated.as_bytes(),
-                portable: false,
-            };
-            (pair.non_stream)(&ctx, completed.as_bytes()).unwrap_or_default()
-        }
-        None => completed.as_bytes().to_vec(),
+    let ctx = cpa_translate::ResponseCtx {
+        model: &req.model,
+        original_request: &req.original_body,
+        translated_request: translated.as_bytes(),
+        portable: false,
     };
-    if out.is_empty() {
-        return Err(crate::upstream::apply_patch_error());
-    }
+    let out = crate::delivery::body(req.response_format, upstream, &ctx, completed.as_bytes())
+        .map_err(|_| crate::upstream::apply_patch_error())?;
     let out = String::from_utf8_lossy(&out).into_owned();
     let out = if req.response_format == Format::OpenAIResponse {
         response::ensure_usage_details(out)
