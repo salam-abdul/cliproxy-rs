@@ -721,7 +721,8 @@ impl Output {
 
     fn error(&self, fault: Fault) -> ExecError {
         match fault {
-            Fault::ApplyPatch | Fault::Translate(_) => crate::upstream::apply_patch_error(),
+            Fault::ApplyPatch | Fault::FinalizeApplyPatch | Fault::Translate(_) => crate::upstream::apply_patch_error(),
+            Fault::Malformed(message) => crate::upstream::model_status_error(502, message.to_string()),
             Fault::MissingFinish => {
                 const MESSAGE: &str = "upstream stream closed before finishReason";
                 self.capture.record(CaptureEvent::ResponseError(MESSAGE));

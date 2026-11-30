@@ -17,6 +17,7 @@ use cpa_common::gostr::GoStr;
 use cpa_common::json as gj;
 use cpa_common::thinking::{self, ModelCaps, RequestThinking, parse_suffix};
 
+use crate::delivery::Identity;
 use crate::openai_compat_go as go;
 use crate::openai_compat_http::{self as wire, Clients, GoHeaders};
 use crate::openai_compat_multipart as multipart;
@@ -573,23 +574,6 @@ fn count_tokens(credential: &Credential, req: &ExecRequest, cfg: &Config) -> Res
         headers: Default::default(),
         body: ResponseBody::Buffered(Bytes::from(out)),
     })
-}
-
-/// Same-format passthrough when no pair is registered: one `data:` event per frame.
-struct Identity;
-
-impl StreamTranslator for Identity {
-    fn event(&mut self, event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
-        Ok(if event.starts_with(b"data: [DONE]") {
-            Vec::new()
-        } else {
-            vec![Bytes::copy_from_slice(event)]
-        })
-    }
-
-    fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
-        Ok(Vec::new())
-    }
 }
 
 /// The ExecuteStream scan loop: SSE lines grouped into frames, Go's error detection on
