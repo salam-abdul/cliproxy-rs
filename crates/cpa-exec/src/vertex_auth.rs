@@ -767,12 +767,9 @@ pub fn import(auth_dir: &Path, key_path: &str, prefix: &str) -> Result<PathBuf, 
     go_mkdir_all(dir).map_err(|e| save_failed(format!("auth filestore: create dir failed: {e}")))?;
     // misc.LogSavingCredentials.
     println!("Saving credentials to {}", out.display());
-    std::fs::write(&out, GoValue::Object(doc).encode_indented()).map_err(|e| {
-        save_failed(format!(
-            "vertex credential: create file failed: {}",
-            path_error("open", &out, &e)
-        ))
-    })?;
+    // Go 6021aba9 writes it atomically with mode 0600: the file holds a private key.
+    crate::kimi_auth::write_private(&out, &GoValue::Object(doc).encode_indented())
+        .map_err(|e| save_failed(format!("vertex credential: write file failed: {}: {e}", out.display())))?;
     Ok(out)
 }
 
