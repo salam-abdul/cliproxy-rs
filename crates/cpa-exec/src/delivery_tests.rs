@@ -1,0 +1,425 @@
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use cpa_core::format::Format;
+use cpa_translate::{ResponseCtx, StreamTranslator};
+
+use super::{End, Fault, Observed, Shape, Source, Step};
+
+const GEMINI_TEXT: &[u8] =
+    include_bytes!("../../cpa-translate/tests/fixtures/translation/input/gemini/text.response.json");
+
+fn ctx() -> ResponseCtx<'static> {
+    ResponseCtx {
+        model: "gemini-2.5-pro",
+        original_request: b"{}",
+        translated_request: b"{}",
+        portable: false,
+    }
+}
+
+#[test]
+fn body_without_a_pair_passes_the_body_through() {
+    assert!(cpa_translate::pair(Format::Codex, Format::Gemini).is_none());
+    let body = Shape::GeminiPayloads.body(Format::Codex, &ctx(), br#"{"a":1}"#);
+    assert_eq!(body, Ok(br#"{"a":1}"#.to_vec()));
+}
+
+#[test]
+fn body_matches_the_registered_transform() {
+    let pair = cpa_translate::pair(Format::OpenAI, Format::Gemini).unwrap();
+    let expected = (pair.non_stream)(&ctx(), GEMINI_TEXT).unwrap();
+    assert!(!expected.is_empty());
+    assert_eq!(
+        Shape::GeminiPayloads.body(Format::OpenAI, &ctx(), GEMINI_TEXT),
+        Ok(expected)
+    );
+}
+
+#[test]
+fn for_upstream_lists_the_shared_shape_first() {
+    assert_eq!(Shape::for_upstream(Format::Gemini)[0], Shape::GeminiPayloads);
+    assert_eq!(Shape::for_upstream(Format::Antigravity), [Shape::AntigravityPayloads]);
+    assert_eq!(Shape::for_upstream(Format::Interactions)[0], Shape::InteractionsLines);
+    assert!(Shape::for_upstream(Format::Codex).is_empty());
+    for shape in Shape::for_upstream(Format::Gemini) {
+        assert_eq!(shape.upstream(), Format::Gemini, "{}", shape.name());
+    }
+}
+
+/// A translator that answers each event from a script (`Ok(chunk)` by default) and
+/// records the events it was given.
+#[derive(Default)]
+struct Script {
+    answers: VecDeque<Result<&'static str, &'static str>>,
+    /// An event equal to this fails.
+    fail_on: Option<&'static [u8]>,
+    seen: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl StreamTranslator for Script {
+    fn event(&mut self, event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        self.seen.lock().unwrap().push(event.to_vec());
+        if self.fail_on == Some(event) {
+            return Err(cpa_translate::Error("bad event".into()));
+        }
+        match self.answers.pop_front().unwrap_or(Ok("chunk")) {
+            Ok(chunk) => Ok(vec![Bytes::from_static(chunk.as_bytes())]),
+            Err(message) => Err(cpa_translate::Error(message.into())),
+        }
+    }
+
+    fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        Ok(vec![Bytes::from_static(b"finish")])
+    }
+
+    fn finalize_tool_input(&mut self) -> Vec<Bytes> {
+        vec![Bytes::from_static(b"finalized")]
+    }
+}
+
+fn sources(steps: &[Step]) -> Vec<Source> {
+    steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Chunk(source, _) => Some(*source),
+            _ => None,
+        })
+        .collect()
+}
+
+fn observed(steps: &[Step]) -> Vec<(Observed, Vec<u8>)> {
+    steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Observe(kind, bytes) => Some((*kind, bytes.to_vec())),
+            _ => None,
+        })
+        .collect()
+}
+
+const TEXT_LINE: &[u8] =
+    br#"data: {"candidates":[{"content":{"parts":[{"text":"a"}]}}],"usageMetadata":{"totalTokenCount":3}}"#;
+
+#[test]
+fn a_claude_client_without_a_finish_reason_ends_with_missing_finish() {
+    let mut delivery = Shape::GeminiPayloads.stream_with_translator(Format::Claude, Some(Box::new(Script::default())));
+    delivery.line(TEXT_LINE);
+    let end = delivery.end(End::Clean);
+    assert_eq!(sources(&end), [Source::Finalize]);
+    assert_eq!(end.last(), Some(&Step::Fault(Fault::MissingFinish)));
+}
+
+#[test]
+fn a_prompt_block_counts_as_a_finish_for_vertex() {
+    let mut delivery = Shape::GeminiRawLines.stream_with_translator(Format::Claude, Some(Box::new(Script::default())));
+    delivery.line(br#"data: {"promptFeedback":{"blockReason":"SAFETY"}}"#);
+    let end = delivery.end(End::Clean);
+    assert_eq!(sources(&end), [Source::Finalize, Source::Done, Source::Finish]);
+    assert!(!end.iter().any(|step| matches!(step, Step::Fault(_))), "{end:?}");
+}
+
+#[test]
+fn a_broken_end_only_finalizes() {
+    for shape in [Shape::GeminiPayloads, Shape::GeminiRawLines] {
+        let mut delivery = shape.stream_with_translator(Format::OpenAI, Some(Box::new(Script::default())));
+        delivery.line(TEXT_LINE);
+        assert_eq!(
+            delivery.end(End::Broken),
+            [Step::Chunk(Source::Finalize, Bytes::from_static(b"finalized"))]
+        );
+    }
+}
+
+#[test]
+fn a_translate_error_stops_after_the_chunks_before_it() {
+    let script = Script {
+        answers: VecDeque::from([Ok("first"), Err("broken")]),
+        ..Default::default()
+    };
+    let mut delivery = Shape::GeminiPayloads.stream_with_translator(Format::OpenAI, Some(Box::new(script)));
+    let first = delivery.line(TEXT_LINE);
+    assert_eq!(
+        first.last(),
+        Some(&Step::Chunk(Source::Event, Bytes::from_static(b"first")))
+    );
+    let second = delivery.line(TEXT_LINE);
+    assert_eq!(
+        second.last(),
+        Some(&Step::Fault(Fault::Translate(cpa_translate::Error("broken".into()))))
+    );
+}
+
+#[test]
+fn a_done_fault_skips_finish() {
+    let script = Script {
+        fail_on: Some(b"[DONE]"),
+        ..Default::default()
+    };
+    let mut delivery = Shape::GeminiPayloads.stream_with_translator(Format::OpenAI, Some(Box::new(script)));
+    let end = delivery.end(End::Clean);
+    assert_eq!(sources(&end), [Source::Finalize]);
+    assert!(matches!(end.last(), Some(Step::Fault(Fault::Translate(_)))), "{end:?}");
+}
+
+#[test]
+fn gemini_observes_the_filtered_line_and_vertex_the_raw_line() {
+    let filtered = crate::gemini_stream::filter_sse_usage_metadata(TEXT_LINE);
+    assert_ne!(filtered, TEXT_LINE);
+
+    let script = Script::default();
+    let seen = script.seen.clone();
+    let mut delivery = Shape::GeminiPayloads.stream_with_translator(Format::OpenAI, Some(Box::new(script)));
+    let steps = delivery.line(TEXT_LINE);
+    assert_eq!(observed(&steps), [(Observed::Line, filtered.clone())]);
+    assert_eq!(seen.lock().unwrap()[0], filtered.strip_prefix(b"data: ").unwrap());
+
+    let script = Script::default();
+    let seen = script.seen.clone();
+    let mut delivery = Shape::GeminiRawLines.stream_with_translator(Format::OpenAI, Some(Box::new(script)));
+    let steps = delivery.line(TEXT_LINE);
+    assert_eq!(observed(&steps), [(Observed::Line, TEXT_LINE.to_vec())]);
+    assert_eq!(seen.lock().unwrap()[0], [TEXT_LINE, b"\r\n"].concat());
+}
+
+#[test]
+fn a_tool_input_failure_stops_after_the_event_chunks() {
+    struct Failing;
+    impl StreamTranslator for Failing {
+        fn event(&mut self, _: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
+            Ok(vec![Bytes::from_static(b"failed event")])
+        }
+        fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
+            Ok(vec![])
+        }
+        fn tool_input_failed(&self) -> bool {
+            true
+        }
+    }
+    let mut delivery = Shape::GeminiRawLines.stream_with_translator(Format::OpenAI, Some(Box::new(Failing)));
+    let steps = delivery.line(TEXT_LINE);
+    assert_eq!(
+        steps[1..],
+        [
+            Step::Chunk(Source::Event, Bytes::from_static(b"failed event")),
+            Step::Fault(Fault::ApplyPatch)
+        ]
+    );
+}
+
+#[test]
+fn a_joined_payload_is_observed_as_a_model_line() {
+    let mut delivery =
+        Shape::AntigravityPayloads.stream_with_translator(Format::OpenAI, Some(Box::new(Script::default())));
+    let steps = delivery.line(b"{\"a\":\n1}");
+    assert_eq!(observed(&steps), [(Observed::ModelLine, b"{\"a\":\n1}".to_vec())]);
+    assert_eq!(sources(&steps), [Source::Event]);
+}
+
+#[test]
+fn an_error_object_outside_the_http_range_is_a_502() {
+    let line = br#"data: {"error":{"code":7}}"#;
+    let mut delivery =
+        Shape::AntigravityPayloads.stream_with_translator(Format::OpenAI, Some(Box::new(Script::default())));
+    let steps = delivery.line(line);
+    assert_eq!(
+        steps,
+        [
+            Step::Observe(Observed::Line, Bytes::from_static(line)),
+            Step::Fault(Fault::UpstreamError {
+                status: 502,
+                payload: Bytes::from_static(br#"{"error":{"code":7}}"#),
+            }),
+        ]
+    );
+    let steps = delivery.line(br#"data: {"error":{"code":429}}"#);
+    assert!(
+        matches!(
+            steps.last(),
+            Some(Step::Fault(Fault::UpstreamError { status: 429, .. }))
+        ),
+        "{steps:?}"
+    );
+}
+
+#[test]
+fn antigravity_needs_no_finish_signal() {
+    let mut delivery =
+        Shape::AntigravityPayloads.stream_with_translator(Format::Claude, Some(Box::new(Script::default())));
+    delivery.line(TEXT_LINE);
+    let end = delivery.end(End::Clean);
+    assert_eq!(sources(&end), [Source::Finalize, Source::Done, Source::Finish]);
+    assert_eq!(sources(&delivery.end(End::Broken)), [Source::Finalize]);
+}
+
+#[test]
+fn the_joiner_joins_a_split_payload() {
+    let mut joiner = super::PayloadJoiner::default();
+    assert_eq!(joiner.push(b"data: {\"a\":"), None);
+    assert_eq!(joiner.push(b"1}"), Some(Bytes::from_static(b"{\"a\":\n1}")));
+    assert_eq!(
+        joiner.push(b"data: {\"b\":2}"),
+        Some(Bytes::from_static(b"data: {\"b\":2}"))
+    );
+}
+
+#[test]
+fn a_relay_chunk_is_split_into_frames() {
+    let script = Script::default();
+    let seen = script.seen.clone();
+    let mut delivery = Shape::GeminiWholeFrames.stream_with_translator(Format::OpenAI, Some(Box::new(script)));
+    let steps = delivery.line(b"data: {\"a\":1}\n\ndata: {\"b\":2}\n\n");
+    assert_eq!(
+        observed(&steps),
+        [
+            (Observed::Line, b"data: {\"a\":1}\n\n".to_vec()),
+            (Observed::Line, b"data: {\"b\":2}\n\n".to_vec())
+        ]
+    );
+    assert_eq!(sources(&steps), [Source::Event, Source::Event]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [b"data: {\"a\":1}\n\n".to_vec(), b"data: {\"b\":2}\n\n".to_vec()]
+    );
+}
+
+#[test]
+fn an_http_response_is_translated_unfiltered() {
+    const PAYLOAD: &[u8] =
+        br#"{"candidates":[{"content":{"parts":[{"text":"a"}]}}],"usageMetadata":{"totalTokenCount":3}}"#;
+    let script = Script::default();
+    let seen = script.seen.clone();
+    let mut delivery = Shape::GeminiWholeFrames.stream_with_translator(Format::OpenAI, Some(Box::new(script)));
+    let steps = delivery.whole(PAYLOAD);
+    assert_eq!(*seen.lock().unwrap(), [PAYLOAD.to_vec()]);
+    assert!(observed(&steps).is_empty());
+    assert_eq!(sources(&steps), [Source::Event, Source::Finalize, Source::Finish]);
+}
+
+#[test]
+fn an_ai_studio_end_finalizes_and_finishes() {
+    for end in [End::Clean, End::Broken] {
+        let mut delivery =
+            Shape::GeminiWholeFrames.stream_with_translator(Format::Claude, Some(Box::new(Script::default())));
+        assert_eq!(
+            sources(&delivery.end(end)),
+            [Source::Finalize, Source::Finish],
+            "{end:?}"
+        );
+    }
+}
+
+#[test]
+fn a_codex_client_gets_colon_spaced_passthrough() {
+    let payload = br#"{"a":1}"#;
+    let spaced = crate::aistudio::ensure_colon_spaced_json(payload);
+    assert_ne!(spaced, payload);
+    let mut delivery = Shape::GeminiWholeFrames.stream(Format::Codex, &ctx());
+    let steps = delivery.whole(payload);
+    assert_eq!(steps.first(), Some(&Step::Chunk(Source::Event, Bytes::from(spaced))));
+}
+
+#[test]
+fn each_frame_payload_is_observed_once() {
+    let script = Script::default();
+    let seen = script.seen.clone();
+    let mut delivery = Shape::InteractionsLines.stream_with_translator(Format::OpenAI, Some(Box::new(script)));
+    let mut steps = Vec::new();
+    for line in [&b"event: x"[..], b"data: {\"a\":1}", b"", b"data: {\"b\":2}"] {
+        steps.extend(delivery.line(line));
+    }
+    steps.extend(delivery.end(End::Clean));
+    assert_eq!(
+        observed(&steps),
+        [
+            (Observed::Line, b"{\"a\":1}".to_vec()),
+            (Observed::Line, b"{\"b\":2}".to_vec())
+        ]
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[1], b"data: {\"a\":1}\r\n");
+    assert_eq!(seen.last().unwrap(), b"\n");
+}
+
+#[test]
+fn a_broken_end_runs_the_full_end() {
+    let mut delivery =
+        Shape::InteractionsLines.stream_with_translator(Format::OpenAI, Some(Box::new(Script::default())));
+    delivery.line(b"data: {\"a\":1}");
+    assert_eq!(
+        sources(&delivery.end(End::Broken)),
+        [Source::Event, Source::Finalize, Source::Finish]
+    );
+}
+
+#[test]
+fn an_interactions_client_gets_frames_without_the_translator() {
+    let event = br#"{"event_type":"content.delta"}"#;
+    let mut delivery = Shape::InteractionsEvents.stream(Format::Interactions, &ctx());
+    assert_eq!(
+        delivery.line(event),
+        [Step::Chunk(
+            Source::Event,
+            Bytes::from([&b"data: "[..], event, b"\n\n"].concat())
+        )]
+    );
+    assert_eq!(delivery.end(End::Broken), []);
+    assert_eq!(
+        delivery.end(End::Clean),
+        [Step::Chunk(Source::Done, Bytes::from_static(b"data: [DONE]\n\n"))]
+    );
+}
+
+#[test]
+fn a_devin_event_reaches_the_translator_as_one_sse_event() {
+    let script = Script::default();
+    let seen = script.seen.clone();
+    let mut delivery = Shape::InteractionsEvents.stream_with_translator(Format::OpenAI, Some(Box::new(script)));
+    assert_eq!(
+        delivery.line(b"{}"),
+        [Step::Chunk(Source::Event, Bytes::from_static(b"chunk"))]
+    );
+    assert_eq!(*seen.lock().unwrap(), [b"{}\n\n".to_vec()]);
+}
+
+#[test]
+fn a_clean_end_runs_finish_after_a_done_error() {
+    let script = Script {
+        fail_on: Some(b"[DONE]\n\n"),
+        ..Default::default()
+    };
+    let mut delivery = Shape::InteractionsEvents.stream_with_translator(Format::OpenAI, Some(Box::new(script)));
+    let end = delivery.end(End::Clean);
+    assert_eq!(
+        end,
+        [
+            Step::Fault(Fault::Translate(cpa_translate::Error("bad event".into()))),
+            Step::Chunk(Source::Finish, Bytes::from_static(b"finish")),
+        ]
+    );
+}
+
+#[test]
+fn a_broken_end_finalizes_and_allows_more_events() {
+    let mut delivery =
+        Shape::InteractionsEvents.stream_with_translator(Format::OpenAI, Some(Box::new(Script::default())));
+    assert_eq!(
+        delivery.end(End::Broken),
+        [Step::Chunk(Source::Finalize, Bytes::from_static(b"finalized"))]
+    );
+    assert_eq!(
+        delivery.line(b"{}"),
+        [Step::Chunk(Source::Event, Bytes::from_static(b"chunk"))]
+    );
+}
+
+#[test]
+fn interactions_lines_without_a_pair_pass_lines_through() {
+    assert!(cpa_translate::pair(Format::Codex, Format::Interactions).is_none());
+    let mut delivery = Shape::InteractionsLines.stream(Format::Codex, &ctx());
+    assert_eq!(
+        delivery.line(b"data: {}"),
+        [Step::Chunk(Source::Event, Bytes::from_static(b"data: {}"))]
+    );
+}

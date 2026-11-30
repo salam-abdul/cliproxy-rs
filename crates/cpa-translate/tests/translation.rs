@@ -5,6 +5,10 @@
 //! pair translates its client format's request and its upstream format's replies, and the
 //! normalized outputs are compared with `fixtures/translation/golden/<client>__<upstream>/`.
 //!
+//! Upstream formats whose executors feed the translator through `cpa_exec::delivery`
+//! run every delivery shape of that format: the first shape's output is the shared
+//! golden, and another shape whose output differs has its own `<name>@<shape>` golden.
+//!
 //! `UPDATE_GOLDEN=1` rewrites the goldens. A golden changes only in the commit that
 //! changes that behavior, with the reason in the commit message.
 
@@ -20,6 +24,7 @@ mod golden;
 mod normalize;
 
 use cpa_core::format::Format;
+use cpa_exec::delivery::{End, Fault, PayloadJoiner, Shape, Step};
 use cpa_translate::{
     RequestCtx, ResponseCtx, pair, stream_with, token_count, translate_request, translate_token_count,
 };
@@ -154,7 +159,7 @@ fn shown(result: Result<Vec<u8>, cpa_translate::Error>) -> Vec<u8> {
 /// The stream translator driven the way the upstream's executor drives it.
 fn run_stream(client: Format, upstream: Format, ctx: &ResponseCtx<'_>, sse: &[u8]) -> Vec<u8> {
     let delivery = deliver::stream(upstream, sse);
-    let mut t = stream_with(client, upstream, ctx, delivery.options).expect("registered pair");
+    let mut t = stream_with(client, upstream, ctx, Default::default()).expect("registered pair");
     let mut out = Vec::new();
     let push = |frames: Result<Vec<bytes::Bytes>, cpa_translate::Error>, out: &mut Vec<u8>| match frames {
         Ok(frames) => frames.iter().for_each(|f| out.extend_from_slice(f)),
@@ -171,6 +176,96 @@ fn run_stream(client: Format, upstream: Format, ctx: &ResponseCtx<'_>, sse: &[u8
     }
     push(t.finish(), &mut out);
     out
+}
+
+/// `bufio.ScanLines` over a whole body: lines without `\n`, one trailing `\r` dropped,
+/// a final unterminated line kept.
+fn scan_lines(body: &[u8]) -> Vec<&[u8]> {
+    let mut lines: Vec<&[u8]> = body.split(|b| *b == b'\n').collect();
+    if lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.into_iter().map(|l| l.strip_suffix(b"\r").unwrap_or(l)).collect()
+}
+
+/// Appends `steps`' chunks and any fault to `out`; true once a fault ended the stream.
+fn render(steps: Vec<Step>, out: &mut Vec<u8>) -> bool {
+    let mut faulted = false;
+    for step in steps {
+        match step {
+            Step::Chunk(_, chunk) => out.extend_from_slice(&chunk),
+            Step::Observe(..) => {}
+            Step::Fault(fault) => {
+                out.extend_from_slice(&shown_fault(&fault));
+                faulted = true;
+            }
+        }
+    }
+    faulted
+}
+
+fn shown_fault(fault: &Fault) -> Vec<u8> {
+    match fault {
+        Fault::Translate(e) => format!("<error: {e}>\n").into_bytes(),
+        fault => format!("<fault: {}>\n", fault.name()).into_bytes(),
+    }
+}
+
+/// The stream translator driven through `shape`, with the input its executor reads:
+/// scanned lines, Antigravity's joined payloads (grounding resolution is not exercised),
+/// AI Studio's relay chunk (the whole fixture), or Devin's events (each SSE event's data
+/// payload). Input stops at the first fault, as the executor's stream does.
+fn run_shape(shape: Shape, client: Format, ctx: &ResponseCtx<'_>, sse: &[u8]) -> Vec<u8> {
+    let mut delivery = shape.stream(client, ctx);
+    let inputs: Vec<Vec<u8>> = match shape {
+        Shape::AntigravityPayloads => {
+            let mut joiner = PayloadJoiner::default();
+            scan_lines(sse)
+                .into_iter()
+                .filter_map(|line| joiner.push(line))
+                .map(|payload| payload.to_vec())
+                .collect()
+        }
+        Shape::GeminiWholeFrames => vec![sse.to_vec()],
+        Shape::InteractionsEvents => deliver::event_payloads(sse),
+        _ => scan_lines(sse).into_iter().map(<[u8]>::to_vec).collect(),
+    };
+    let mut out = Vec::new();
+    for input in &inputs {
+        // Devin builds its own failure event when the upstream fails: it finalizes tool
+        // input, sends the failure, and ends the stream with an error instead of `[DONE]`.
+        if shape == Shape::InteractionsEvents && is_failure_event(input) {
+            if !render(delivery.end(End::Broken), &mut out) {
+                render(delivery.line(input), &mut out);
+            }
+            return out;
+        }
+        if render(delivery.line(input), &mut out) {
+            return out;
+        }
+    }
+    render(delivery.end(End::Clean), &mut out);
+    out
+}
+
+fn is_failure_event(event: &[u8]) -> bool {
+    let value: serde_json::Value = serde_json::from_slice(event).unwrap_or_default();
+    matches!(
+        value["event_type"].as_str(),
+        Some("interaction.failed" | "response.failed")
+    )
+}
+
+/// Checks each shape's output: the first against `{base}.{ext}`, any other that differs
+/// against `{base}@{shape}.{ext}`.
+fn check_shapes(goldens: &mut Goldens, base: &str, ext: &str, outs: &[(Shape, Vec<u8>)]) {
+    let Some((_, shared)) = outs.first() else { return };
+    goldens.check(&format!("{base}.{ext}"), shared);
+    for (shape, out) in &outs[1..] {
+        if out != shared {
+            goldens.check(&format!("{base}@{}.{ext}", shape.name()), out);
+        }
+    }
 }
 
 #[test]
@@ -221,6 +316,7 @@ fn translations_match_their_goldens() {
                         .and_then(|sse| deliver::non_stream(upstream, sse, json.as_deref()))
                         .or_else(|| json.clone())
                         .filter(|_| !STREAM_ONLY.contains(scenario));
+                    let shapes = Shape::for_upstream(upstream);
                     if let Some(body) = buffered_body {
                         let ctx = ResponseCtx {
                             model,
@@ -228,16 +324,42 @@ fn translations_match_their_goldens() {
                             translated_request: &raw_buffered,
                             portable: false,
                         };
-                        let out = twice(&format!("{label}.response"), &mut failures, || {
-                            shown((p.non_stream)(&ctx, &body))
-                        });
-                        goldens.check(&format!("{label}.response.json"), &out);
-                        failures.extend(expect::check(
-                            &dir,
-                            scenario,
-                            Kind::Response,
-                            &facts(client, Kind::Response, &out),
-                        ));
+                        let outs: Vec<(Option<Shape>, Vec<u8>)> = if shapes.is_empty() {
+                            vec![(
+                                None,
+                                twice(&format!("{label}.response"), &mut failures, || {
+                                    shown((p.non_stream)(&ctx, &body))
+                                }),
+                            )]
+                        } else {
+                            shapes
+                                .iter()
+                                .map(|&shape| {
+                                    let out =
+                                        twice(&format!("{label}.response@{}", shape.name()), &mut failures, || {
+                                            shape
+                                                .body(client, &ctx, &body)
+                                                .unwrap_or_else(|fault| shown_fault(&fault))
+                                        });
+                                    (Some(shape), out)
+                                })
+                                .collect()
+                        };
+                        for (_, out) in &outs {
+                            failures.extend(expect::check(
+                                &dir,
+                                scenario,
+                                Kind::Response,
+                                &facts(client, Kind::Response, out),
+                            ));
+                        }
+                        match outs[0].0 {
+                            None => goldens.check(&format!("{label}.response.json"), &outs[0].1),
+                            Some(_) => {
+                                let outs: Vec<_> = outs.into_iter().map(|(s, o)| (s.unwrap(), o)).collect();
+                                check_shapes(&mut goldens, &format!("{label}.response"), "json", &outs);
+                            }
+                        }
                     }
                     if let Some(sse) = &sse {
                         let ctx = ResponseCtx {
@@ -246,16 +368,36 @@ fn translations_match_their_goldens() {
                             translated_request: &raw_streamed,
                             portable: false,
                         };
-                        let out = twice(&format!("{label}.stream"), &mut failures, || {
-                            run_stream(client, upstream, &ctx, sse)
-                        });
-                        goldens.check(&format!("{label}.stream.sse"), &out);
-                        failures.extend(expect::check(
-                            &dir,
-                            scenario,
-                            Kind::Stream,
-                            &facts(client, Kind::Stream, &out),
-                        ));
+                        if shapes.is_empty() {
+                            let out = twice(&format!("{label}.stream"), &mut failures, || {
+                                run_stream(client, upstream, &ctx, sse)
+                            });
+                            goldens.check(&format!("{label}.stream.sse"), &out);
+                            failures.extend(expect::check(
+                                &dir,
+                                scenario,
+                                Kind::Stream,
+                                &facts(client, Kind::Stream, &out),
+                            ));
+                        } else {
+                            let outs: Vec<(Shape, Vec<u8>)> = shapes
+                                .iter()
+                                .map(|&shape| {
+                                    let out = twice(&format!("{label}.stream@{}", shape.name()), &mut failures, || {
+                                        run_shape(shape, client, &ctx, sse)
+                                    });
+                                    (shape, out)
+                                })
+                                .collect();
+                            for (shape, out) in &outs {
+                                failures.extend(
+                                    expect::check(&dir, scenario, Kind::Stream, &facts(client, Kind::Stream, out))
+                                        .into_iter()
+                                        .map(|f| format!("{} shape: {f}", shape.name())),
+                                );
+                            }
+                            check_shapes(&mut goldens, &format!("{label}.stream"), "sse", &outs);
+                        }
                     }
                 }
             }

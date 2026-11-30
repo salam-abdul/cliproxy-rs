@@ -26,11 +26,12 @@ use cpa_core::config::Config;
 use cpa_core::credential::{Credential, MetadataPatch};
 use cpa_core::exec::{ExecError, ExecRequest, ExecResponse, ExecStream, FailureScope, Operation, ResponseBody};
 use cpa_core::format::Format;
-use cpa_translate::{ResponseCtx, StreamTranslator};
+use cpa_translate::ResponseCtx;
 use futures_util::StreamExt;
 use serde_json::Value;
 
 use crate::codex_quota::Snapshot;
+use crate::delivery::{Delivery, End, Fault, Shape, Source, Step};
 use crate::devin_auth::DevinAuth;
 use crate::devin_models::resolve_chat_model_uid;
 use crate::devin_request::parse_interactions;
@@ -532,7 +533,7 @@ impl DevinExecutor {
             portable: false,
         };
         if req.stream {
-            let translator = pair.map(|pair| (pair.stream)(&ctx));
+            let delivery = Shape::InteractionsEvents.stream(response_format, &ctx);
             let claude = ClaudeInputTokens::new(
                 req.source_format,
                 Format::Interactions,
@@ -542,7 +543,7 @@ impl DevinExecutor {
             let stream = DevinStream::new(
                 req.model.clone(),
                 response_format,
-                translator,
+                delivery,
                 claude,
                 reader,
                 req.usage.clone(),
@@ -576,13 +577,9 @@ impl DevinExecutor {
                 return Err(e);
             }
         };
-        let out = match pair {
-            Some(pair) => (pair.non_stream)(&ctx, &interactions)
-                .ok()
-                .filter(|out| !out.is_empty())
-                .ok_or_else(crate::upstream::apply_patch_error)?,
-            None => interactions.clone(),
-        };
+        let out = Shape::InteractionsEvents
+            .body(response_format, &ctx, &interactions)
+            .map_err(|_| crate::upstream::apply_patch_error())?;
         if req.usage.enabled() {
             req.usage
                 .response_body(Format::Interactions, &usage_payload(&interactions, "model"));
@@ -983,7 +980,7 @@ struct DevinStream {
     reader: Option<FrameReader>,
     model: String,
     response_format: Format,
-    translator: Option<Box<dyn StreamTranslator>>,
+    delivery: Delivery,
     claude: ClaudeInputTokens,
     out: VecDeque<Result<Bytes, ExecError>>,
     interaction_id: String,
@@ -1055,7 +1052,7 @@ impl DevinStream {
     fn new(
         model: String,
         response_format: Format,
-        translator: Option<Box<dyn StreamTranslator>>,
+        delivery: Delivery,
         claude: ClaudeInputTokens,
         reader: FrameReader,
         usage_sink: cpa_core::exec::UsageSink,
@@ -1070,7 +1067,7 @@ impl DevinStream {
             reader: Some(reader),
             model,
             response_format,
-            translator,
+            delivery,
             claude,
             out: VecDeque::new(),
             interaction_id: interaction_id(),
@@ -1120,18 +1117,38 @@ impl DevinStream {
     /// Ends the stream with `error` after any client frames still pending.
     fn fail(&mut self, error: ExecError) {
         self.ended = true;
-        if let Some(t) = self.translator.as_mut() {
-            self.out.extend(t.flush_frames().into_iter().map(Ok));
-        }
+        self.out.extend(self.delivery.flush().into_iter().map(Ok));
         self.out.push_back(Err(error));
     }
 
-    /// Client chunks for one translated batch: Responses usage details and the Claude
-    /// input-token estimate, unless the translator rejected apply_patch input
-    /// (`TranslateStreamWithClaudeInputTokens`).
-    fn deliver(&mut self, mut chunks: Vec<Bytes>) {
-        let failed = self.translator.as_ref().is_some_and(|t| t.tool_input_failed());
-        if !failed {
+    /// Client chunks for one batch of delivery steps, and the fault that ended it. Event
+    /// and `[DONE]` chunks get Responses usage details and the Claude input-token
+    /// estimate unless the translator rejected apply_patch input right after them
+    /// (`TranslateStreamWithClaudeInputTokens`); finalization and final-flush chunks are
+    /// written as they are.
+    fn deliver(&mut self, steps: Vec<Step>) -> Option<Fault> {
+        let mut translated = Vec::new();
+        let mut fault = None;
+        for step in steps {
+            match step {
+                Step::Chunk(Source::Event | Source::Done, chunk) => translated.push(chunk),
+                Step::Chunk(Source::Finalize | Source::Finish, chunk) => {
+                    self.write_translated(std::mem::take(&mut translated), true);
+                    self.out.push_back(Ok(chunk));
+                }
+                Step::Fault(f) => {
+                    self.write_translated(std::mem::take(&mut translated), f != Fault::ApplyPatch);
+                    fault.get_or_insert(f);
+                }
+                Step::Observe(..) => {}
+            }
+        }
+        self.write_translated(translated, true);
+        fault
+    }
+
+    fn write_translated(&mut self, mut chunks: Vec<Bytes>, post_process: bool) {
+        if post_process {
             if self.response_format == Format::OpenAIResponse {
                 for c in &mut chunks {
                     *c = Bytes::from(ensure_responses_usage_details(c));
@@ -1176,42 +1193,25 @@ impl DevinStream {
             // Go logs `trimmed + "\n"`.
             capture_chunk(&self.capture, &[trimmed.as_slice(), b"\n"].concat());
         }
-        if self.response_format == Format::Interactions {
-            let mut frame = b"data: ".to_vec();
-            frame.extend_from_slice(&trimmed);
-            frame.extend_from_slice(b"\n\n");
-            self.out.push_back(Ok(Bytes::from(frame)));
-            return true;
-        }
-        let Some(t) = self.translator.as_mut() else {
-            return true;
-        };
-        // The shared Interactions-upstream adapter reads SSE: one event per blank line.
-        match t.event(&[trimmed.as_slice(), b"\n\n"].concat()) {
-            Ok(chunks) => self.deliver(chunks),
-            Err(e) => {
+        let steps = self.delivery.line(&trimmed);
+        match self.deliver(steps) {
+            None => true,
+            Some(fault) => {
                 self.translation_failed = true;
-                self.fail(ExecError::local(502, FailureScope::Request, e.to_string()));
-                return false;
+                self.fail(match fault {
+                    Fault::Translate(e) => ExecError::local(502, FailureScope::Request, e.to_string()),
+                    _ => crate::upstream::apply_patch_error(),
+                });
+                false
             }
         }
-        if self.translator.as_ref().is_some_and(|t| t.tool_input_failed()) {
-            self.translation_failed = true;
-            self.fail(crate::upstream::apply_patch_error());
-            return false;
-        }
-        true
     }
 
     /// `EndApplyPatchStream`: finalize tool input at transport end; true when that
     /// failed the stream.
     fn end_apply_patch(&mut self) -> bool {
-        let Some(t) = self.translator.as_mut() else {
-            return false;
-        };
-        let chunks = t.finalize_tool_input();
-        let failed = t.tool_input_failed();
-        self.out.extend(chunks.into_iter().map(Ok));
+        let steps = self.delivery.end(End::Broken);
+        let failed = self.deliver(steps).is_some();
         if failed {
             self.translation_failed = true;
             self.fail(crate::upstream::apply_patch_error());
@@ -1605,22 +1605,10 @@ impl DevinStream {
             capture_chunk(&self.capture, &chunk);
         }
         self.ended = true;
-        if self.response_format == Format::Interactions {
-            self.out.push_back(Ok(Bytes::from_static(b"data: [DONE]\n\n")));
-            return;
-        }
-        // The synthetic [DONE] goes through the translator like an event.
-        let Some(t) = self.translator.as_mut() else {
-            return;
-        };
-        if let Ok(chunks) = t.event(b"[DONE]\n\n") {
-            self.deliver(chunks);
-        }
-        if let Some(t) = self.translator.as_mut()
-            && let Ok(chunks) = t.finish()
-        {
-            self.out.extend(chunks.into_iter().map(Ok));
-        }
+        // An Interactions client gets `data: [DONE]`; others get the synthetic `[DONE]`
+        // through the translator like an event, whatever it answers.
+        let steps = self.delivery.end(End::Clean);
+        let _ = self.deliver(steps);
     }
 }
 

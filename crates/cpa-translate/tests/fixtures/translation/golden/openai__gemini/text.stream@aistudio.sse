@@ -1,0 +1,4 @@
+data: {"choices": [{"delta": {"content": "Hello","reasoning_content": null,"role": "assistant","tool_calls": null},"finish_reason": null,"index": 0,"native_finish_reason": null}],"created": 0,"id": "resp-fixture-1","model": "gemini-2.5-pro","object": "chat.completion.chunk"}
+
+data: {"choices": [{"delta": {"content": " there.","reasoning_content": null,"role": "assistant","tool_calls": null},"finish_reason": "stop","index": 0,"native_finish_reason": "stop"}],"created": 0,"id": "resp-fixture-1","model": "gemini-2.5-pro","object": "chat.completion.chunk","usage": {"completion_tokens": 3,"prompt_tokens": 12,"total_tokens": 15}}
+

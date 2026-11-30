@@ -650,7 +650,7 @@ async fn stream_summary_buffers_only_while_responses_are_logged() {
         let mut stream = DevinStream::new(
             "swe-2".into(),
             Format::Interactions,
-            None,
+            crate::delivery::Shape::InteractionsEvents.stream_with_translator(Format::Interactions, None),
             claude,
             reader,
             Default::default(),
@@ -878,7 +878,7 @@ async fn a_truncated_or_failed_devin_body_is_not_replayed() {
         let items: Vec<_> = DevinStream::new(
             "swe-2".into(),
             Format::Interactions,
-            None,
+            crate::delivery::Shape::InteractionsEvents.stream_with_translator(Format::Interactions, None),
             claude,
             FrameReader::new(body),
             Default::default(),
@@ -927,4 +927,50 @@ async fn a_trailer_error_after_frames_marks_the_response_broken() {
         assert!(!statusless, "{name}");
         assert_eq!(error.after_accept, after, "{name}");
     }
+}
+
+/// Event and `[DONE]` chunks get Responses usage details; finalization and final-flush
+/// chunks, and chunks right before an apply_patch fault, are written as they are.
+#[test]
+fn delivered_chunks_get_usage_details_unless_raw() {
+    use crate::delivery::{Fault, Shape, Source, Step};
+    let chunk = Bytes::from_static(
+        b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n",
+    );
+    let patched = Bytes::from(ensure_responses_usage_details(&chunk));
+    assert_ne!(patched, chunk);
+    let mut stream = DevinStream::new(
+        "swe-2".into(),
+        Format::OpenAIResponse,
+        Shape::InteractionsEvents.stream_with_translator(Format::OpenAIResponse, None),
+        ClaudeInputTokens::new(
+            Format::OpenAIResponse,
+            Format::Interactions,
+            Format::OpenAIResponse,
+            Bytes::new(),
+        ),
+        FrameReader::new(futures_util::stream::iter(Vec::<Result<Bytes, ExecError>>::new()).boxed()),
+        Default::default(),
+        Default::default(),
+    );
+    let drained = |stream: &mut DevinStream| -> Vec<Bytes> { stream.out.drain(..).map(Result::unwrap).collect() };
+
+    let fault = stream.deliver(vec![
+        Step::Chunk(Source::Event, chunk.clone()),
+        Step::Chunk(Source::Done, chunk.clone()),
+        Step::Chunk(Source::Finalize, chunk.clone()),
+        Step::Chunk(Source::Finish, chunk.clone()),
+    ]);
+    assert_eq!(fault, None);
+    assert_eq!(
+        drained(&mut stream),
+        [patched.clone(), patched, chunk.clone(), chunk.clone()]
+    );
+
+    let fault = stream.deliver(vec![
+        Step::Chunk(Source::Event, chunk.clone()),
+        Step::Fault(Fault::ApplyPatch),
+    ]);
+    assert_eq!(fault, Some(Fault::ApplyPatch));
+    assert_eq!(drained(&mut stream), [chunk]);
 }

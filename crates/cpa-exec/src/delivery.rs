@@ -1,0 +1,531 @@
+//! How executors feed the stream translator. Each [`Shape`] is one executor's way of
+//! passing what it read from the upstream: which bytes make one translator event, what
+//! the end of the stream sends, and which conditions end the stream with a fault. The
+//! translation goldens drive the same shapes, so they record translator output for the
+//! input the translator really sees.
+//!
+//! A [`Delivery`] owns the translator and returns [`Step`]s. Client-side work (framing
+//! for the client, usage details, the Claude input-token estimate, usage and capture
+//! sinks, and building the error a fault ends the stream with) stays in the executor.
+
+use bytes::Bytes;
+use cpa_common::json as gj;
+use cpa_core::config::go_trim_space;
+use cpa_core::exec::ExecStream;
+use cpa_core::format::Format;
+use cpa_translate::stream::StreamOptions;
+use cpa_translate::{ResponseCtx, StreamTranslator};
+use futures_util::StreamExt;
+
+/// One executor's way of feeding the stream translator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// `gemini.rs` generateContent: each scanned line's bare JSON payload, with
+    /// non-terminal usage filtered.
+    GeminiPayloads,
+    /// `antigravity.rs`: each payload after [`antigravity_payloads`] joined it, as one
+    /// whole event.
+    AntigravityPayloads,
+    /// `vertex.rs`: every scanned line, prefixes and blank lines included.
+    GeminiRawLines,
+    /// `aistudio.rs`: each SSE frame of a relay chunk as one whole event.
+    GeminiWholeFrames,
+    /// `gemini.rs` native Interactions: every scanned line; the translator groups them
+    /// into frames.
+    InteractionsLines,
+    /// `devin.rs`: Interactions events the executor builds from Devin's own protocol.
+    InteractionsEvents,
+}
+
+/// How the upstream stream ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// The upstream finished normally.
+    Clean,
+    /// A read error, or a stream that ended without its terminator.
+    Broken,
+}
+
+/// What produced a chunk; executors post-process chunks by source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// An upstream event.
+    Event,
+    /// The translator's tool-input finalization.
+    Finalize,
+    /// A synthetic `[DONE]`.
+    Done,
+    /// The translator's final flush.
+    Finish,
+}
+
+/// Which usage observation a payload feeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Observed {
+    /// A line or frame payload the usage reporter reads model and usage from.
+    Line,
+    /// A payload the reporter reads only the response model from.
+    ModelLine,
+}
+
+/// A condition that ends the stream; the executor builds the error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// The translator rejected apply_patch tool input, or a non-stream translation
+    /// failed or came out empty.
+    ApplyPatch,
+    /// The translator returned an error.
+    Translate(cpa_translate::Error),
+    /// A Claude client's stream closed before any finish signal.
+    MissingFinish,
+    /// The upstream sent an error object in the stream.
+    UpstreamError { status: u16, payload: Bytes },
+}
+
+impl Fault {
+    /// The name a golden records.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Fault::ApplyPatch => "apply_patch",
+            Fault::Translate(_) => "translate",
+            Fault::MissingFinish => "missing_finish",
+            Fault::UpstreamError { .. } => "upstream_error",
+        }
+    }
+}
+
+/// One result of feeding the translator. A fault ends a batch of steps, except in a
+/// Devin clean end, which flushes after a `[DONE]` fault (see [`Delivery::end`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    Chunk(Source, Bytes),
+    Observe(Observed, Bytes),
+    Fault(Fault),
+}
+
+impl Shape {
+    /// The name goldens use for this shape's own files.
+    pub fn name(self) -> &'static str {
+        match self {
+            Shape::GeminiPayloads => "gemini",
+            Shape::AntigravityPayloads => "antigravity",
+            Shape::GeminiRawLines => "vertex",
+            Shape::GeminiWholeFrames => "aistudio",
+            Shape::InteractionsLines => "interactions",
+            Shape::InteractionsEvents => "devin",
+        }
+    }
+
+    /// The upstream format the translator reads.
+    pub fn upstream(self) -> Format {
+        match self {
+            Shape::GeminiPayloads | Shape::GeminiRawLines | Shape::GeminiWholeFrames => Format::Gemini,
+            Shape::AntigravityPayloads => Format::Antigravity,
+            Shape::InteractionsLines | Shape::InteractionsEvents => Format::Interactions,
+        }
+    }
+
+    /// Every shape that feeds `upstream`, the one whose output the shared goldens
+    /// record first.
+    pub fn for_upstream(upstream: Format) -> &'static [Shape] {
+        match upstream {
+            Format::Gemini => &[Shape::GeminiPayloads, Shape::GeminiRawLines, Shape::GeminiWholeFrames],
+            Format::Antigravity => &[Shape::AntigravityPayloads],
+            Format::Interactions => &[Shape::InteractionsLines, Shape::InteractionsEvents],
+            _ => &[],
+        }
+    }
+
+    fn options(self) -> StreamOptions {
+        match self {
+            Shape::AntigravityPayloads => StreamOptions {
+                whole_events: true,
+                ..Default::default()
+            },
+            Shape::GeminiWholeFrames => StreamOptions {
+                whole_events: true,
+                chunk: Some(crate::aistudio::ensure_colon_spaced_json),
+            },
+            _ => StreamOptions::default(),
+        }
+    }
+
+    /// A delivery for `client` with the registered translator, built with this shape's
+    /// options, or without a registered pair one that passes each event through (Go's
+    /// `TranslateStream` fallback). Devin translates nothing without a pair, and frames
+    /// events itself for an Interactions client.
+    pub fn stream(self, client: Format, ctx: &ResponseCtx<'_>) -> Delivery {
+        if self == Shape::InteractionsEvents && client == Format::Interactions {
+            return self.stream_with_translator(client, None);
+        }
+        let options = self.options();
+        let translator = cpa_translate::stream_with(client, self.upstream(), ctx, options).or_else(|| {
+            (self != Shape::InteractionsEvents).then(|| Box::new(Unregistered(options)) as Box<dyn StreamTranslator>)
+        });
+        self.stream_with_translator(client, translator)
+    }
+
+    /// [`Shape::stream`] with a given translator.
+    pub fn stream_with_translator(self, client: Format, translator: Option<Box<dyn StreamTranslator>>) -> Delivery {
+        Delivery {
+            shape: self,
+            client,
+            translator,
+            saw_finish: false,
+            frame: Vec::new(),
+        }
+    }
+
+    /// The non-stream translation: the registered transform, or the body itself when
+    /// none is registered. A failed or empty translation is [`Fault::ApplyPatch`] (Go's
+    /// empty-output check).
+    pub fn body(self, client: Format, ctx: &ResponseCtx<'_>, data: &[u8]) -> Result<Vec<u8>, Fault> {
+        let out = match cpa_translate::pair(client, self.upstream()) {
+            Some(pair) => (pair.non_stream)(ctx, data).map_err(|_| Fault::ApplyPatch)?,
+            None => data.to_vec(),
+        };
+        if out.is_empty() {
+            return Err(Fault::ApplyPatch);
+        }
+        Ok(out)
+    }
+}
+
+/// The translator and per-stream state of one shape.
+pub struct Delivery {
+    shape: Shape,
+    client: Format,
+    translator: Option<Box<dyn StreamTranslator>>,
+    /// Gemini and Vertex: a line carried a finish signal (`geminiStreamHasFinishSignal`).
+    saw_finish: bool,
+    /// Interactions lines: Go's frame, whose payload each blank line and the end hand to
+    /// the usage reporter (emitFrame's observation).
+    frame: Vec<u8>,
+}
+
+impl Delivery {
+    /// One input: a scanned line, a joined payload, a relay chunk or a built event,
+    /// depending on the shape.
+    pub fn line(&mut self, input: &[u8]) -> Vec<Step> {
+        let mut steps = Vec::new();
+        match self.shape {
+            Shape::GeminiPayloads => {
+                self.saw_finish |= crate::gemini::gemini_stream_has_finish_signal(input);
+                let filtered = crate::gemini_stream::filter_sse_usage_metadata(input);
+                // Go observes the response model on the raw line and usage on the
+                // filtered payload; the filter only drops non-terminal usageMetadata,
+                // which the model reader ignores.
+                steps.push(Step::Observe(Observed::Line, Bytes::copy_from_slice(&filtered)));
+                if let Some(payload) = crate::gemini_stream::json_payload(&filtered) {
+                    self.translate(payload, Source::Event, &mut steps);
+                }
+            }
+            Shape::GeminiRawLines => {
+                // Go's reporter sees each raw line (model and usage, unfiltered).
+                steps.push(Step::Observe(Observed::Line, Bytes::copy_from_slice(input)));
+                self.saw_finish |= crate::gemini::gemini_stream_has_finish_signal(input);
+                self.translate(&line_event(input), Source::Event, &mut steps);
+            }
+            Shape::AntigravityPayloads => self.antigravity_payload(input, &mut steps),
+            Shape::GeminiWholeFrames => {
+                for frame in crate::aistudio::split_relay_frames(input) {
+                    let filtered = crate::gemini_stream::filter_sse_usage_metadata(&frame);
+                    steps.push(Step::Observe(Observed::Line, Bytes::copy_from_slice(&filtered)));
+                    if self.translate(&filtered, Source::Event, &mut steps) {
+                        break;
+                    }
+                }
+            }
+            Shape::InteractionsLines => {
+                if input.trim_ascii().is_empty() {
+                    self.report_frame(&mut steps);
+                } else {
+                    if !self.frame.is_empty() {
+                        self.frame.push(b'\n');
+                    }
+                    self.frame.extend_from_slice(input);
+                }
+                self.translate(&line_event(input), Source::Event, &mut steps);
+            }
+            Shape::InteractionsEvents => {
+                if self.client == Format::Interactions {
+                    steps.push(Step::Chunk(Source::Event, sse_data(input)));
+                } else {
+                    // The shared Interactions-upstream adapter reads SSE: one event per
+                    // blank line.
+                    self.translate(&[input, b"\n\n"].concat(), Source::Event, &mut steps);
+                }
+            }
+        }
+        steps
+    }
+
+    /// [`Shape::GeminiWholeFrames`]: a whole relay HTTP response, then the clean end.
+    pub fn whole(&mut self, payload: &[u8]) -> Vec<Step> {
+        let mut steps = Vec::new();
+        if !self.translate(payload, Source::Event, &mut steps) {
+            steps.extend(self.end(End::Clean));
+        }
+        steps
+    }
+
+    /// The end of the upstream stream.
+    ///
+    /// Gemini and Vertex: a clean end finalizes tool input, then sends `[DONE]` and the
+    /// final flush; a Claude client whose stream carried no finish signal gets
+    /// [`Fault::MissingFinish`] instead. A broken end only finalizes.
+    ///
+    /// Antigravity: as Gemini, without the finish-signal rule. AI Studio: finalization,
+    /// then the final flush. Interactions lines, either way: the pending frame (Go's
+    /// final emitFrame), then finalization and the final flush.
+    ///
+    /// Devin events: a clean end sends `[DONE]` and the final flush without finalizing,
+    /// and runs the flush even after a `[DONE]` fault, so its steps may hold a fault
+    /// before more chunks. An Interactions client gets `data: [DONE]` instead. A broken
+    /// end only finalizes, and the executor may still send events after it.
+    pub fn end(&mut self, end: End) -> Vec<Step> {
+        let mut steps = Vec::new();
+        match (self.shape, end) {
+            (Shape::GeminiPayloads | Shape::GeminiRawLines, End::Broken) => {
+                self.finalize(&mut steps);
+            }
+            (Shape::GeminiPayloads | Shape::GeminiRawLines, End::Clean) => {
+                if self.client == Format::Claude && !self.saw_finish {
+                    if !self.finalize(&mut steps) {
+                        steps.push(Step::Fault(Fault::MissingFinish));
+                    }
+                } else {
+                    self.end_with_done(b"[DONE]", &mut steps);
+                }
+            }
+            (Shape::AntigravityPayloads, End::Broken) => {
+                self.finalize(&mut steps);
+            }
+            (Shape::AntigravityPayloads, End::Clean) => {
+                self.end_with_done(b"[DONE]", &mut steps);
+            }
+            (Shape::GeminiWholeFrames, _) => {
+                let _ = self.finalize(&mut steps) || self.finish(&mut steps);
+            }
+            (Shape::InteractionsLines, _) => {
+                self.report_frame(&mut steps);
+                let _ = self.translate(b"\n", Source::Event, &mut steps)
+                    || self.finalize(&mut steps)
+                    || self.finish(&mut steps);
+            }
+            (Shape::InteractionsEvents, End::Clean) => {
+                if self.client == Format::Interactions {
+                    steps.push(Step::Chunk(Source::Done, sse_data(b"[DONE]")));
+                } else {
+                    // Devin sends the synthetic `[DONE]` like an event, then flushes
+                    // whatever that answered.
+                    self.translate(b"[DONE]\n\n", Source::Done, &mut steps);
+                    self.finish(&mut steps);
+                }
+            }
+            (Shape::InteractionsEvents, End::Broken) => {
+                self.finalize(&mut steps);
+            }
+        }
+        steps
+    }
+
+    /// Client frames still pending, before a terminal error is written.
+    pub fn flush(&mut self) -> Vec<Bytes> {
+        self.translator.as_mut().map(|t| t.flush_frames()).unwrap_or_default()
+    }
+
+    /// One Antigravity payload from [`antigravity_payloads`].
+    fn antigravity_payload(&mut self, item: &[u8], steps: &mut Vec<Step>) {
+        // A payload joined from several lines; its usage is not observed (Go reads usage
+        // from each scanned line, and no part of a split payload parses alone).
+        let assembled = item.contains(&b'\n');
+        if !assembled {
+            steps.push(Step::Observe(Observed::Line, Bytes::copy_from_slice(item)));
+        }
+        let Some(payload) = crate::gemini_stream::json_payload(item) else {
+            return;
+        };
+        // Go v8.0.27 (4e4dede4): an `error` object ends the stream with its code (502
+        // outside 400 to 599) and the payload as the message.
+        let error = gj::get(payload, "error");
+        if error.exists() {
+            let code = error.get("code").int();
+            let status = u16::try_from(code)
+                .ok()
+                .filter(|c| (400..=599).contains(c))
+                .unwrap_or(502);
+            steps.push(Step::Fault(Fault::UpstreamError {
+                status,
+                payload: Bytes::copy_from_slice(payload),
+            }));
+            return;
+        }
+        if assembled {
+            steps.push(Step::Observe(Observed::ModelLine, Bytes::copy_from_slice(payload)));
+        }
+        self.translate(payload, Source::Event, steps);
+    }
+
+    /// emitFrame's `ObserveResponseModel(payload)` and `ParseInteractionsStreamUsage`.
+    fn report_frame(&mut self, steps: &mut Vec<Step>) {
+        let payload = cpa_translate::stream::interactions_frame_payload(&self.frame);
+        self.frame.clear();
+        if !payload.is_empty() {
+            steps.push(Step::Observe(Observed::Line, Bytes::from(payload)));
+        }
+    }
+
+    /// One translator event; true once the stream must stop.
+    fn translate(&mut self, event: &[u8], source: Source, steps: &mut Vec<Step>) -> bool {
+        let Some(translator) = self.translator.as_mut() else {
+            return false;
+        };
+        match translator.event(event) {
+            Ok(chunks) => steps.extend(chunks.into_iter().map(|chunk| Step::Chunk(source, chunk))),
+            Err(error) => {
+                steps.push(Step::Fault(Fault::Translate(error)));
+                return true;
+            }
+        }
+        self.checked(steps)
+    }
+
+    /// helps.EndApplyPatchStream: the tool-input finalization when the upstream ends,
+    /// before any synthetic `[DONE]`.
+    fn finalize(&mut self, steps: &mut Vec<Step>) -> bool {
+        let Some(translator) = self.translator.as_mut() else {
+            return false;
+        };
+        let chunks = translator.finalize_tool_input();
+        steps.extend(chunks.into_iter().map(|chunk| Step::Chunk(Source::Finalize, chunk)));
+        self.checked(steps)
+    }
+
+    /// The translator's final flush.
+    fn finish(&mut self, steps: &mut Vec<Step>) -> bool {
+        let Some(translator) = self.translator.as_mut() else {
+            return false;
+        };
+        match translator.finish() {
+            Ok(chunks) => steps.extend(chunks.into_iter().map(|chunk| Step::Chunk(Source::Finish, chunk))),
+            Err(error) => {
+                steps.push(Step::Fault(Fault::Translate(error)));
+                return true;
+            }
+        }
+        self.checked(steps)
+    }
+
+    /// Finalization, then `done` through the translator, then the final flush, each
+    /// only while the stream has not stopped.
+    fn end_with_done(&mut self, done: &[u8], steps: &mut Vec<Step>) -> bool {
+        self.finalize(steps) || self.translate(done, Source::Done, steps) || self.finish(steps)
+    }
+
+    /// helps.StopApplyPatchStream: invalid apply_patch input ends the stream after the
+    /// frames already returned.
+    fn checked(&self, steps: &mut Vec<Step>) -> bool {
+        let failed = self.translator.as_ref().is_some_and(|t| t.tool_input_failed());
+        if failed {
+            steps.push(Step::Fault(Fault::ApplyPatch));
+        }
+        failed
+    }
+}
+
+/// The Antigravity stream loop's line handling before a payload is used (Go v8.0.27,
+/// 4e4dede4): each scanned line with its non-terminal usage filtered, and a JSON payload
+/// split over several lines joined (each later line trimmed and without `data:`,
+/// newline-separated) until the joined text parses. A joined payload is one item with
+/// newlines in it, which a scanned line never has. Lines that end no pending payload
+/// are not validated again, so joining stays linear in the payload's size.
+#[derive(Default)]
+pub struct PayloadJoiner {
+    pending: Vec<u8>,
+}
+
+impl PayloadJoiner {
+    /// The item `line` completes, if any.
+    pub fn push(&mut self, line: &[u8]) -> Option<Bytes> {
+        let filtered = crate::gemini_stream::filter_sse_usage_metadata(line);
+        if self.pending.is_empty() {
+            return match crate::gemini_stream::json_payload(&filtered) {
+                Some(payload) if !gj::valid(payload) => {
+                    self.pending = payload.to_vec();
+                    None
+                }
+                _ => Some(Bytes::from(filtered)),
+            };
+        }
+        let mut piece = go_trim_space(&filtered);
+        if let Some(rest) = piece.strip_prefix(b"data:") {
+            piece = go_trim_space(rest);
+        }
+        if !piece.is_empty() {
+            self.pending.push(b'\n');
+            self.pending.extend_from_slice(piece);
+        }
+        // The pending text starts with `{` and its pieces are trimmed, so it can only
+        // become valid with a piece that ends in `}`.
+        (piece.ends_with(b"}") && gj::valid(&self.pending)).then(|| Bytes::from(std::mem::take(&mut self.pending)))
+    }
+}
+
+/// [`PayloadJoiner`] over a stream of scanned lines; errors pass through.
+pub fn antigravity_payloads(lines: ExecStream) -> ExecStream {
+    lines
+        .scan(PayloadJoiner::default(), |joiner, item| {
+            let out = match item {
+                Ok(line) => joiner.push(&line).map(Ok),
+                Err(error) => Some(Err(error)),
+            };
+            std::future::ready(Some(out))
+        })
+        .filter_map(std::future::ready)
+        .boxed()
+}
+
+/// `data: <payload>\n\n`.
+fn sse_data(payload: &[u8]) -> Bytes {
+    Bytes::from([&b"data: "[..], payload, b"\n\n"].concat())
+}
+
+/// The terminator executors append to a scanned line to pass it as one translator
+/// event. The translators split events like bufio.ScanLines, which drops one `\r`
+/// before each `\n`, so `\r\n` hands them the line exactly as Go's scanner returned it
+/// (including a trailing `\r` of its own).
+pub(crate) const LINE_END: &[u8] = b"\r\n";
+
+pub(crate) fn line_event(line: &[u8]) -> Vec<u8> {
+    [line, LINE_END].concat()
+}
+
+/// Go's `TranslateStream` without a registered transform: the payload as one chunk.
+/// Every shape but Devin's uses it when no pair is registered (today a Codex client of a
+/// Gemini upstream). Executors that pass scanned lines as line events get the line back
+/// without the terminator.
+#[derive(Default)]
+pub(crate) struct Unregistered(pub(crate) StreamOptions);
+
+impl StreamTranslator for Unregistered {
+    fn event(&mut self, event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        let line = if self.0.whole_events {
+            event
+        } else {
+            event.strip_suffix(LINE_END).unwrap_or(event)
+        };
+        Ok(vec![match self.0.chunk {
+            Some(hook) => Bytes::from(hook(line)),
+            None => Bytes::copy_from_slice(line),
+        }])
+    }
+
+    fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+#[path = "delivery_tests.rs"]
+mod tests;

@@ -35,6 +35,7 @@ use crate::antigravity_credits as credits;
 use crate::antigravity_models as models;
 use crate::antigravity_replay as replay;
 use crate::antigravity_request as ag;
+use crate::delivery::Shape;
 use crate::devin_wire::SensitiveWords;
 use crate::gemini::{self, Output};
 use crate::gemini_stream as sse;
@@ -651,7 +652,7 @@ impl AntigravityExecutor {
             )
             .await;
         req.usage.response_body(Format::Antigravity, &data);
-        let out = gemini::translate_non_stream(&req, Format::Antigravity, &prepared.translated, &data)?;
+        let out = gemini::translate_non_stream(&req, Shape::AntigravityPayloads, &prepared.translated, &data)?;
         Ok(ExecResponse {
             status: 200,
             headers,
@@ -699,7 +700,7 @@ impl AntigravityExecutor {
             .resolve_grounding(credential, cfg, req.source_format, &req, &prepared.translated, merged)
             .await;
         req.usage.response_body(Format::Antigravity, &merged);
-        let out = gemini::translate_non_stream(&req, Format::Antigravity, &prepared.translated, &merged)?;
+        let out = gemini::translate_non_stream(&req, Shape::AntigravityPayloads, &prepared.translated, &merged)?;
         Ok(ExecResponse {
             status: 200,
             headers,
@@ -734,7 +735,7 @@ impl AntigravityExecutor {
         }
         // Usage filtering and split-payload joining come before grounding resolution, as
         // in Go, which resolves each joined payload.
-        lines = gemini::antigravity_payloads(lines);
+        lines = crate::delivery::antigravity_payloads(lines);
         if ag::resolves_grounding_urls(req.source_format, &req.body, &prepared.translated) {
             let resolver = Grounding {
                 client: self.plain.get(&Proxy::effective(credential, cfg)),
@@ -749,13 +750,10 @@ impl AntigravityExecutor {
         // The Claude input-token estimate reads the cleaned original request. Each
         // payload is one translator call, newlines included: Go v8.0.27 joins a payload
         // split over lines before translating it.
-        let options = cpa_translate::stream::StreamOptions {
-            whole_events: true,
-            ..Default::default()
-        };
-        let output = Output::with_options(&req, Format::Antigravity, &prepared.translated, options)
-            .with_claude_original(req.body.clone());
-        let mut body = gemini::gemini_lines(lines, output, Format::Antigravity);
+        let delivery =
+            Shape::AntigravityPayloads.stream(req.response_format, &gemini::response_ctx(&req, &prepared.translated));
+        let output = Output::new(&req, Format::Antigravity).with_claude_original(req.body.clone());
+        let mut body = gemini::delivered(lines, delivery, output);
         if let Some(commit) = commit {
             body = commit.on_clean_end(body);
         }
