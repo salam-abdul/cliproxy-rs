@@ -25,6 +25,7 @@ use crate::codex_oauth::{self, CodexOAuth};
 use crate::codex_quota::QuotaSignals;
 use crate::codex_request::{self as request, Call, Settings, View};
 use crate::codex_response::{self as response, Bootstrap, Processor};
+use crate::delivery::{Delivery, End, Fault, Shape, Step};
 
 pub use crate::codex_request::DEFAULT_BASE_URL;
 pub use crate::codex_ws::{ClientFrames, SteeringInput};
@@ -907,7 +908,7 @@ fn client_stream(req: &ExecRequest, translated: &str, upstream: ExecStream) -> E
 /// but skips the usage and input-token touch-ups for those chunks.
 fn translate_stream(req: &ExecRequest, translated: &str, upstream: ExecStream) -> ExecStream {
     let responses_client = req.response_format == Format::OpenAIResponse;
-    let Some(pair) = cpa_translate::pair(req.response_format, Format::Codex) else {
+    if cpa_translate::pair(req.response_format, Format::Codex).is_none() {
         return if responses_client {
             upstream
                 .map(|chunk| chunk.map(response::ensure_usage_details_chunk))
@@ -922,7 +923,7 @@ fn translate_stream(req: &ExecRequest, translated: &str, upstream: ExecStream) -
         translated_request: translated.as_bytes(),
         portable: false,
     };
-    let translator = (pair.stream)(&ctx);
+    let delivery = Shape::CodexEvents.stream(req.response_format, &ctx);
     let original = if req.original_body.is_empty() {
         req.body.clone()
     } else {
@@ -930,9 +931,21 @@ fn translate_stream(req: &ExecRequest, translated: &str, upstream: ExecStream) -
     };
     let claude =
         crate::gemini_stream::ClaudeInputTokens::new(req.source_format, Format::Codex, req.response_format, original);
+    translated_events(delivery, claude, responses_client, upstream)
+}
+
+/// The translated stream: each upstream event through `delivery`, with the Claude
+/// input-token estimate and a Responses client's usage details while tool input has not
+/// failed. A translate or transport error ends the stream after the pending client frame.
+fn translated_events(
+    delivery: Delivery,
+    claude: crate::gemini_stream::ClaudeInputTokens,
+    responses_client: bool,
+    upstream: ExecStream,
+) -> ExecStream {
     struct State {
         upstream: ExecStream,
-        translator: Box<dyn cpa_translate::StreamTranslator>,
+        delivery: Delivery,
         /// Claude clients' `message_start` input-token estimate.
         claude: crate::gemini_stream::ClaudeInputTokens,
         responses_client: bool,
@@ -941,10 +954,45 @@ fn translate_stream(req: &ExecRequest, translated: &str, upstream: ExecStream) -
         failed: Option<ExecError>,
         done: bool,
     }
+    impl State {
+        fn apply(&mut self, steps: Vec<Step>) {
+            let mut events = Vec::new();
+            let mut fault = None;
+            for step in steps {
+                match step {
+                    Step::Chunk(_, chunk) => events.push(chunk),
+                    Step::Observe(..) => {}
+                    Step::Fault(f) => fault = Some(f),
+                }
+            }
+            if !self.delivery.tool_input_failed() {
+                self.claude.apply(&mut events);
+                if self.responses_client {
+                    events = events.into_iter().map(response::ensure_usage_details_chunk).collect();
+                }
+            }
+            self.ready.extend(events);
+            if let Some(fault) = fault {
+                self.fail(match fault {
+                    Fault::Translate(error) => translate_error(error),
+                    // The Codex shape raises no other fault.
+                    _ => crate::upstream::apply_patch_error(),
+                });
+            }
+        }
+
+        /// Go's responsesSSEFramer flushes the pending client frame before a terminal
+        /// error is written.
+        fn fail(&mut self, error: ExecError) {
+            self.ready.extend(self.delivery.flush());
+            self.failed = Some(error);
+            self.done = true;
+        }
+    }
     futures_util::stream::unfold(
         State {
             upstream,
-            translator,
+            delivery,
             claude,
             responses_client,
             ready: Default::default(),
@@ -962,30 +1010,19 @@ fn translate_stream(req: &ExecRequest, translated: &str, upstream: ExecStream) -
                 if st.done {
                     return None;
                 }
-                let result = match st.upstream.next().await {
-                    Some(Ok(event)) => st.translator.event(&event).map_err(translate_error),
-                    Some(Err(error)) => Err(error),
+                match st.upstream.next().await {
+                    Some(Ok(event)) => {
+                        let steps = st.delivery.line(&event);
+                        st.apply(steps);
+                    }
+                    Some(Err(error)) => {
+                        st.delivery.end(End::Broken);
+                        st.fail(error);
+                    }
                     None => {
                         st.done = true;
-                        st.translator.finish().map_err(translate_error)
-                    }
-                };
-                match result {
-                    Ok(mut events) => {
-                        if !st.translator.tool_input_failed() {
-                            st.claude.apply(&mut events);
-                            if st.responses_client {
-                                events = events.into_iter().map(response::ensure_usage_details_chunk).collect();
-                            }
-                        }
-                        st.ready.extend(events);
-                    }
-                    Err(error) => {
-                        // Go's responsesSSEFramer flushes the pending client frame before a
-                        // terminal error is written.
-                        st.ready.extend(st.translator.flush_frames());
-                        st.failed = Some(error);
-                        st.done = true;
+                        let steps = st.delivery.end(End::Clean);
+                        st.apply(steps);
                     }
                 }
             }

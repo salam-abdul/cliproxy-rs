@@ -1500,3 +1500,57 @@ async fn split_sse_events_spend_the_bootstrap_budget() {
         }
     }
 }
+
+/// Echoes each event; tool input fails on the event equal to `reject`.
+struct RejectsOn {
+    reject: &'static [u8],
+    failed: bool,
+}
+
+impl cpa_translate::StreamTranslator for RejectsOn {
+    fn event(&mut self, event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        self.failed |= event == self.reject;
+        Ok(vec![Bytes::copy_from_slice(event)])
+    }
+
+    fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        Ok(Vec::new())
+    }
+
+    fn tool_input_failed(&self) -> bool {
+        self.failed
+    }
+}
+
+/// Go keeps streaming after an apply_patch tool-input rejection (Codex supports the tool
+/// natively), but chunks translated after it skip the Responses usage details.
+#[tokio::test]
+async fn codex_stream_keeps_going_after_a_tool_rejection_without_post_processing() {
+    const COMPLETED: &[u8] = b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+    const REJECTED: &[u8] = b"data: {\"type\":\"response.output_item.done\"}\n\n";
+    let translator = RejectsOn {
+        reject: REJECTED,
+        failed: false,
+    };
+    let delivery =
+        crate::delivery::Shape::CodexEvents.stream_with_translator(Format::OpenAIResponse, Some(Box::new(translator)));
+    let req = plain_request(true, None);
+    let claude = crate::gemini_stream::ClaudeInputTokens::new(
+        Format::OpenAIResponse,
+        Format::Codex,
+        Format::OpenAIResponse,
+        req.body.clone(),
+    );
+    let events = [COMPLETED, REJECTED, COMPLETED].map(|e| Ok(Bytes::from_static(e)));
+    let upstream = futures_util::stream::iter(events).boxed();
+    let out: Vec<Bytes> = super::translated_events(delivery, claude, true, upstream)
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    let detailed = response::ensure_usage_details_chunk(Bytes::from_static(COMPLETED));
+    assert_ne!(detailed, COMPLETED);
+    assert_eq!(
+        out,
+        [detailed, Bytes::from_static(REJECTED), Bytes::from_static(COMPLETED)]
+    );
+}
