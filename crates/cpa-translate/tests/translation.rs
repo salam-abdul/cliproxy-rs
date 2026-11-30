@@ -190,8 +190,8 @@ fn shown_fault(fault: &Fault) -> Vec<u8> {
 
 /// The stream translator driven through `shape`, with the input its executor reads:
 /// scanned lines, Antigravity's joined payloads (grounding resolution is not exercised),
-/// AI Studio's relay chunk (the whole fixture), or Devin's events (each SSE event's data
-/// payload, or Claude's and Codex's processed events). xAI and Meta get each scanned
+/// AI Studio's relay chunk (the whole fixture), Devin's events (each SSE event's data
+/// payload), or Claude's and Codex's processed events. xAI and Meta get each scanned
 /// line as a one-line group. Input stops at the first fault, and once the shape ended the
 /// stream itself (an OpenAI-compatible `[DONE]` frame), as the executor's stream does.
 /// The apply_patch Responses bridge and xAI's and Meta's line rewrites are not modeled:

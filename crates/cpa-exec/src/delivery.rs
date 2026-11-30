@@ -5,8 +5,9 @@
 //! input the translator really sees.
 //!
 //! A [`Delivery`] owns the translator and returns [`Step`]s. Client-side work (framing
-//! for the client, usage details, the Claude input-token estimate, usage and capture
-//! sinks, and building the error a fault ends the stream with) stays in the executor.
+//! for the client, usage details on translated chunks, the Claude input-token estimate,
+//! usage and capture sinks, and building the error a fault ends the stream with) stays
+//! in the executor. Meta's usage details on the input line are a shape edit.
 
 use bytes::Bytes;
 use cpa_common::json as gj;
@@ -107,7 +108,7 @@ pub enum Fault {
     /// An OpenAI-compatible frame Go rejects; the text is the error message.
     Malformed(&'static str),
     /// The translator rejected apply_patch tool input during the finalization at the end
-    /// of an OpenAI or Responses stream.
+    /// of an OpenAI-compatible, Kimi chat or Claude-upstream stream.
     FinalizeApplyPatch,
 }
 
@@ -779,8 +780,8 @@ pub(crate) fn line_event(line: &[u8]) -> Vec<u8> {
 }
 
 /// Go's `TranslateStream` without a registered transform: the payload as one chunk.
-/// Every shape but Devin's uses it when no pair is registered (today a Codex client of a
-/// Gemini upstream). Executors that pass scanned lines as line events get the line back
+/// The Gemini, Antigravity, Vertex, AI Studio and Interactions-lines shapes use it when no
+/// pair is registered (today a Codex client of a Gemini upstream). Executors that pass scanned lines as line events get the line back
 /// without the terminator.
 #[derive(Default)]
 pub(crate) struct Unregistered(pub(crate) StreamOptions);

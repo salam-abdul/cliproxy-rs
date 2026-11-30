@@ -375,8 +375,8 @@ fn identifier(credential: &Credential) -> &'static str {
     }
 }
 
-/// `TranslateNonStream`: the shape's non-stream translation, with Go's answer to an
-/// empty or failed one; then Responses usage details.
+/// `TranslateNonStream`: the non-stream translation of the shape's upstream format, with
+/// Go's answer to an empty or failed one; then Responses usage details.
 pub(crate) fn translate_non_stream(
     req: &ExecRequest,
     shape: Shape,

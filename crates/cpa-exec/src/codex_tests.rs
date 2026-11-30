@@ -1554,3 +1554,65 @@ async fn codex_stream_keeps_going_after_a_tool_rejection_without_post_processing
         [detailed, Bytes::from_static(REJECTED), Bytes::from_static(COMPLETED)]
     );
 }
+
+/// Fails the event `bad` and, when `fail_finish`, the final flush; holds one client frame
+/// that `flush_frames` returns.
+struct Holding {
+    fail_finish: bool,
+}
+
+impl cpa_translate::StreamTranslator for Holding {
+    fn event(&mut self, event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        if event == b"bad" {
+            return Err(cpa_translate::Error("malformed event".into()));
+        }
+        Ok(vec![Bytes::copy_from_slice(event)])
+    }
+
+    fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        if self.fail_finish {
+            return Err(cpa_translate::Error("bad finish".into()));
+        }
+        Ok(Vec::new())
+    }
+
+    fn flush_frames(&mut self) -> Vec<Bytes> {
+        vec![Bytes::from_static(b"held")]
+    }
+}
+
+/// Go's responsesSSEFramer flushes the pending client frame before a translator error,
+/// a transport error or a failed final flush ends the Codex stream.
+#[tokio::test]
+async fn codex_stream_errors_flush_the_pending_frame() {
+    async fn run(events: Vec<Result<Bytes, ExecError>>, fail_finish: bool) -> Vec<Result<Bytes, ExecError>> {
+        let delivery = crate::delivery::Shape::CodexEvents
+            .stream_with_translator(Format::OpenAIResponse, Some(Box::new(Holding { fail_finish })));
+        let req = plain_request(true, None);
+        let claude = crate::gemini_stream::ClaudeInputTokens::new(
+            Format::OpenAIResponse,
+            Format::Codex,
+            Format::OpenAIResponse,
+            req.body.clone(),
+        );
+        super::translated_events(delivery, claude, false, futures_util::stream::iter(events).boxed())
+            .collect()
+            .await
+    }
+    let ok = |b: &'static [u8]| Ok(Bytes::from_static(b));
+    let shown = |out: &[Result<Bytes, ExecError>]| -> Vec<String> {
+        out.iter()
+            .map(|r| match r {
+                Ok(b) => String::from_utf8_lossy(b).into_owned(),
+                Err(e) => format!("ERR {} {:?}", e.status, e.scope),
+            })
+            .collect()
+    };
+    let translate = run(vec![ok(b"e1"), ok(b"bad"), ok(b"e2")], false).await;
+    assert_eq!(shown(&translate), ["e1", "held", "ERR 502 Request"]);
+    let reset = ExecError::local(599, FailureScope::Transport, "reset");
+    let transport = run(vec![ok(b"e1"), Err(reset)], false).await;
+    assert_eq!(shown(&transport), ["e1", "held", "ERR 599 Transport"]);
+    let finish = run(vec![ok(b"e1")], true).await;
+    assert_eq!(shown(&finish), ["e1", "held", "ERR 502 Request"]);
+}
