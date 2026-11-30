@@ -2,8 +2,9 @@
 //! `AIStudioExecutor` over a real `wsrelay.Manager` with a scripted browser connected by
 //! websocket (tests/reference/aistudio). Each scenario replays the browser's replies to
 //! a Rust relay session and compares the relayed frame, the output, the client stream
-//! bytes, errors and the reasoning effort reported for usage. Expected values come only
-//! from Go.
+//! bytes, errors and the reasoning effort reported for usage. Expected values come from
+//! that Go recording, plus the stream ends that [`go_stream_chunks`] adds by hand from
+//! later Go source.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +17,23 @@ use crate::gemini::tests::{Captured, Captures, UsageReports, client_bytes};
 
 const FIXTURE: &str = include_str!("../tests/fixtures/aistudio_go.json");
 const CHANNEL: &str = "aistudio-test";
+
+/// The client chunks Go streams for a scenario. The fixture was recorded before Go
+/// 5ec3144 added `finishStream`, which translates `[DONE]` after a clean end
+/// (STREAM_END, or after an HTTP response). The ends added here are what Go 6960763
+/// answers to that `[DONE]`: `ConvertGeminiResponseToClaude` sends only `message_stop`
+/// for a message whose content block and `message_delta` were already sent, and a Codex
+/// client, which has no registered pair, gets `[DONE]` back unchanged.
+fn go_stream_chunks(scenario: &Value) -> Vec<Value> {
+    let mut chunks = scenario["chunks"].as_array().cloned().unwrap_or_default();
+    let end = match scenario["name"].as_str().unwrap() {
+        "stream_claude_bare" => "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n\n",
+        "stream_codex_no_pair" => "[DONE]",
+        _ => return chunks,
+    };
+    chunks.push(Value::from(end));
+    chunks
+}
 
 fn request(s: &Value) -> ExecRequest {
     let op = s["op"].as_str().unwrap();
@@ -174,11 +192,7 @@ async fn go_reference_scenarios() {
             }
             _ => s,
         };
-        let want_stream = client_bytes(
-            client,
-            alt,
-            expected["chunks"].as_array().map_or(&[][..], Vec::as_slice),
-        );
+        let want_stream = client_bytes(client, alt, &go_stream_chunks(expected));
         assert_eq!(
             norm(&String::from_utf8_lossy(&streamed)),
             norm(&String::from_utf8_lossy(&want_stream)),
@@ -379,7 +393,7 @@ async fn multiframe_relay_chunks_preserve_every_translation_and_usage_frame() {
         };
         let (_, actual) = tokio::join!(browser, run);
         let format = Format::parse(scenario["source"].as_str().unwrap()).unwrap();
-        let expected = client_bytes(format, false, scenario["chunks"].as_array().unwrap());
+        let expected = client_bytes(format, false, &go_stream_chunks(scenario));
         assert_eq!(norm(&actual), norm(&expected), "{name}");
         let lines = observed.0.lock().unwrap();
         assert_eq!(lines.len(), 2, "{name}: observe each frame");
