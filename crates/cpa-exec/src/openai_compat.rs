@@ -10,13 +10,14 @@ use cpa_core::config::Config;
 use cpa_core::credential::Credential;
 use cpa_core::exec::{ExecError, ExecRequest, ExecResponse, ExecStream, FailureScope, Operation, ResponseBody};
 use cpa_core::format::Format;
-use cpa_translate::{RequestCtx, ResponseCtx, StreamTranslator};
+use cpa_translate::{RequestCtx, ResponseCtx};
 use futures_util::StreamExt;
 
 use cpa_common::gostr::GoStr;
 use cpa_common::json as gj;
 use cpa_common::thinking::{self, ModelCaps, RequestThinking, parse_suffix};
 
+use crate::delivery::{Delivery, End, Fault, Shape, Step};
 use crate::openai_compat_go as go;
 use crate::openai_compat_http::{self as wire, Clients, GoHeaders};
 use crate::openai_compat_multipart as multipart;
@@ -234,8 +235,7 @@ impl OpenAICompatExecutor {
         } else {
             (Format::OpenAI, "/chat/completions")
         };
-        let response_pair = cpa_translate::pair(req.response_format, target);
-        if response_pair.is_none() && req.response_format != target {
+        if cpa_translate::pair(req.response_format, target).is_none() && req.response_format != target {
             return Err(not_registered("response", req.response_format, target));
         }
         let compat = payload::resolve_compat(credential, cfg);
@@ -302,15 +302,15 @@ impl OpenAICompatExecutor {
             req.original_body.clone()
         };
         if req.stream {
-            let translator: Box<dyn StreamTranslator> = match response_pair {
-                Some(pair) => (pair.stream)(&ResponseCtx {
+            let delivery = Shape::OpenAIFrames.stream(
+                req.response_format,
+                &ResponseCtx {
                     model: &req.model,
                     original_request: &original,
                     translated_request: &body,
                     portable: req.portable_output,
-                }),
-                None => Box::new(Identity),
-            };
+                },
+            );
             let mut lines = wire::lines(upstream, MAX_LINE);
             if req.usage.enabled() {
                 // ObserveResponseModel and StreamUsageBuffer.ObserveOpenAIStream per line.
@@ -323,7 +323,7 @@ impl OpenAICompatExecutor {
                     })
                     .boxed();
             }
-            let stream = frames(lines, translator, req.response_format, capture, req.usage.clone());
+            let stream = frames(lines, delivery, capture, req.usage.clone());
             return Ok(ExecResponse {
                 status: 200,
                 headers: response_headers,
@@ -337,8 +337,15 @@ impl OpenAICompatExecutor {
         if req.usage.enabled() {
             req.usage.response_body(target, &raw);
         }
-        let mut out = match response_pair {
-            Some(pair) => (pair.non_stream)(
+        // The compact call reads an OpenAI Responses body.
+        let shape = if target == Format::OpenAIResponse {
+            Shape::ResponsesLines
+        } else {
+            Shape::OpenAIFrames
+        };
+        let mut out = shape
+            .body(
+                req.response_format,
                 &ResponseCtx {
                     model: &req.model,
                     original_request: &original,
@@ -347,12 +354,7 @@ impl OpenAICompatExecutor {
                 },
                 &raw,
             )
-            .map_err(|_| crate::upstream::apply_patch_error())?,
-            None => raw.to_vec(),
-        };
-        if out.is_empty() {
-            return Err(crate::upstream::apply_patch_error());
-        }
+            .map_err(|_| crate::upstream::apply_patch_error())?;
         if req.response_format == Format::OpenAIResponse {
             out = payload::ensure_responses_usage_details(&out);
         }
@@ -575,34 +577,12 @@ fn count_tokens(credential: &Credential, req: &ExecRequest, cfg: &Config) -> Res
     })
 }
 
-/// Same-format passthrough when no pair is registered: one `data:` event per frame.
-struct Identity;
-
-impl StreamTranslator for Identity {
-    fn event(&mut self, event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
-        Ok(if event.starts_with(b"data: [DONE]") {
-            Vec::new()
-        } else {
-            vec![Bytes::copy_from_slice(event)]
-        })
-    }
-
-    fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
-        Ok(Vec::new())
-    }
-}
-
-/// The ExecuteStream scan loop: SSE lines grouped into frames, Go's error detection on
-/// every frame, and the terminal rules for `[DONE]` and EOF.
+/// The ExecuteStream scan loop: each scanned line is captured, then goes to the
+/// OpenAI-compatible delivery, which groups lines into frames and applies Go's error
+/// detection and its terminal rules for `[DONE]` and EOF. Faults become Go's errors here.
 struct Frames {
-    translator: Box<dyn StreamTranslator>,
-    client: Format,
-    event: String,
-    data: Vec<Vec<u8>>,
+    delivery: Delivery,
     ready: VecDeque<Result<Bytes, ExecError>>,
-    seen_done: bool,
-    saw_finish_reason: bool,
-    failed: bool,
     capture: wire::Capture,
     usage: cpa_core::exec::UsageSink,
 }
@@ -610,174 +590,75 @@ struct Frames {
 impl Frames {
     /// `publishStreamError(err, false)`: the error is logged and published as a failure
     /// before the client gets it.
-    fn fail(&mut self, status: u16, message: impl Into<String>) -> bool {
-        self.fail_with(crate::upstream::model_status_error(status, message.into()))
-    }
-
-    /// [`Self::fail`] with an error built by the caller.
-    fn fail_with(&mut self, error: ExecError) -> bool {
+    fn fail_with(&mut self, error: ExecError) {
         self.capture.error(&error);
         wire::publish_failure(&self.usage, &error);
         self.terminal(error);
-        true
     }
 
     /// `publishStreamError(err, true)`: the upstream's error payload is neither logged nor
     /// published; a fixed text stands in for it.
-    fn fail_payload(&mut self, status: u16, message: impl Into<String>) -> bool {
+    fn fail_payload(&mut self, status: u16, message: impl Into<String>) {
         let logged = crate::upstream::model_status_error(status, "upstream stream returned an error payload");
         self.capture.error(&logged);
         wire::publish_failure(&self.usage, &logged);
         self.terminal(crate::upstream::model_status_error(status, message.into()));
-        true
     }
 
     /// A terminal error: a Responses client first gets the frame its Go framer would
     /// flush (`responsesSSEFramer.Flush`), then the error.
     fn terminal(&mut self, error: ExecError) {
-        let flushed = self.translator.flush_frames();
+        let flushed = self.delivery.flush();
         self.ready.extend(flushed.into_iter().map(Ok));
         self.ready.push_back(Err(error));
-        self.failed = true;
     }
 
-    fn translate(&mut self, line: &[u8]) -> bool {
-        let mut event = line.to_vec();
-        event.extend_from_slice(b"\n\n");
-        match self.translator.event(&event) {
-            Ok(out) => {
-                self.ready.extend(out.into_iter().map(Ok));
-                false
+    /// Queues the chunks of `steps`; true when a fault ended the stream.
+    fn apply(&mut self, steps: Vec<Step>) -> bool {
+        for step in steps {
+            match step {
+                Step::Chunk(_, chunk) => self.ready.push_back(Ok(chunk)),
+                Step::Observe(..) => {}
+                Step::Fault(fault) => {
+                    self.fault(fault);
+                    return true;
+                }
             }
-            Err(e) => self.fail_with(ExecError::local(502, FailureScope::Request, e.to_string())),
-        }
-    }
-
-    /// `processFrame`; true ends the scan.
-    fn frame(&mut self) -> bool {
-        let event = std::mem::take(&mut self.event);
-        let data = std::mem::take(&mut self.data);
-        if data.is_empty() {
-            return payload::error_event(&event) && self.fail(502, "upstream error event ended without data");
-        }
-        if data.len() > 1 && data.iter().any(|d| cpa_core::config::go_trim_space(d) == b"[DONE]") {
-            return self.fail(502, "upstream stream ended with incomplete data before [DONE]");
-        }
-        let joined = data.join(&b"\n"[..]);
-        let payload_bytes = cpa_core::config::go_trim_space(&joined);
-        let done = payload_bytes == b"[DONE]";
-        if done && payload::error_event(&event) {
-            return self.fail(502, "upstream error event ended before [DONE]");
-        }
-        if !done && !go::json_valid(payload_bytes) {
-            return self.fail(502, "upstream stream ended with incomplete SSE data frame");
-        }
-        if !done && let Some(status) = payload::stream_data_error(payload_bytes, &event) {
-            return self.fail_payload(status, String::from_utf8_lossy(payload_bytes));
-        }
-        if !done {
-            self.saw_finish_reason |= gj::get(payload_bytes, "choices")
-                .array()
-                .iter()
-                .any(|choice| !cpa_core::config::go_trim_space(&choice.get("finish_reason").bytes()).is_empty());
-        }
-        let mut line = b"data: ".to_vec();
-        line.extend_from_slice(payload_bytes);
-        if self.translate(&line) {
-            return true;
-        }
-        // helps.ApplyPatchTranslationError: the frame's chunks go out, then the 502.
-        if self.translator.tool_input_failed() {
-            return self.fail_with(crate::upstream::apply_patch_error());
-        }
-        if done {
-            self.seen_done = true;
-        }
-        done
-    }
-
-    /// One scanned line; true ends the scan.
-    fn line(&mut self, line: &[u8]) -> bool {
-        let line = cpa_core::config::go_trim_space(line);
-        if line.is_empty() {
-            return self.frame();
-        }
-        if let Some(rest) = line.strip_prefix(b"data:") {
-            self.data.push(cpa_core::config::go_trim_space(rest).to_vec());
-        } else if let Some(rest) = line.strip_prefix(b"event:") {
-            self.event = String::from_utf8_lossy(cpa_core::config::go_trim_space(rest)).into_owned();
-        } else if line.starts_with(b":") || line.starts_with(b"id:") || line.starts_with(b"retry:") {
-        } else if line.starts_with(b"{") || line.starts_with(b"[") {
-            return self.fail_payload(502, String::from_utf8_lossy(line));
         }
         false
     }
 
-    /// `helps.EndApplyPatchStream` when the transport ends: the translator's closing
-    /// apply_patch frames, then the 502 when its tool input failed. True ends the stream.
-    fn end_tool_input(&mut self) -> bool {
-        let out = self.translator.finalize_tool_input();
-        self.ready.extend(out.into_iter().map(Ok));
-        if self.translator.tool_input_failed() {
-            // RecordApplyPatchStreamFailure publishes; nothing is logged.
-            let error = crate::upstream::apply_patch_error();
-            wire::publish_failure(&self.usage, &error);
-            self.terminal(error);
-            return true;
-        }
-        false
-    }
-
-    /// Clean EOF: flush a pending frame, then Go's terminal rule per client format.
-    fn eof(&mut self) {
-        if !self.seen_done && !self.failed && !self.data.is_empty() {
-            self.frame();
-        }
-        if self.failed || self.end_tool_input() {
-            return;
-        }
-        if !self.seen_done {
-            if self.client == Format::OpenAIResponse || (self.client == Format::Claude && !self.saw_finish_reason) {
-                let error = ExecError::local(502, FailureScope::Request, "upstream stream closed before [DONE]")
-                    .accepted(cpa_core::exec::AfterAccept::Truncated);
-                self.capture.error(&error);
+    fn fault(&mut self, fault: Fault) {
+        match fault {
+            Fault::Malformed(message) => self.fail_with(crate::upstream::model_status_error(502, message)),
+            Fault::UpstreamError { status, payload } => self.fail_payload(status, String::from_utf8_lossy(&payload)),
+            Fault::Translate(e) => self.fail_with(ExecError::local(502, FailureScope::Request, e.to_string())),
+            // helps.ApplyPatchTranslationError: the frame's chunks go out, then the 502.
+            Fault::ApplyPatch => self.fail_with(crate::upstream::apply_patch_error()),
+            // helps.EndApplyPatchStream: RecordApplyPatchStreamFailure publishes; nothing
+            // is logged.
+            Fault::FinalizeApplyPatch => {
+                let error = crate::upstream::apply_patch_error();
                 wire::publish_failure(&self.usage, &error);
                 self.terminal(error);
-                return;
             }
-            if self.translate(b"data: [DONE]") {
-                return;
-            }
-        }
-        self.finish();
-    }
-
-    fn finish(&mut self) {
-        match self.translator.finish() {
-            Ok(out) => self.ready.extend(out.into_iter().map(Ok)),
-            Err(e) => {
-                self.fail_with(ExecError::local(502, FailureScope::Request, e.to_string()));
-            }
+            Fault::MissingFinish => self.fail_with(
+                ExecError::local(502, FailureScope::Request, "upstream stream closed before [DONE]")
+                    .accepted(cpa_core::exec::AfterAccept::Truncated),
+            ),
         }
     }
 }
 
 fn frames(
     lines: ExecStream,
-    translator: Box<dyn StreamTranslator>,
-    client: Format,
+    delivery: Delivery,
     capture: wire::Capture,
     usage: cpa_core::exec::UsageSink,
 ) -> ExecStream {
     let state = Frames {
-        translator,
-        client,
-        event: String::new(),
-        data: Vec::new(),
+        delivery,
         ready: VecDeque::new(),
-        seen_done: false,
-        saw_finish_reason: false,
-        failed: false,
         capture,
         usage,
     };
@@ -797,10 +678,13 @@ fn frames(
                 Some(Ok(line)) => {
                     // AppendAPIResponseChunk per scanned line.
                     state.capture.chunk(&line);
-                    if state.line(&line) {
-                        if !state.failed && !state.end_tool_input() {
-                            state.finish();
-                        }
+                    let steps = state.delivery.line(&line);
+                    if state.apply(steps) {
+                        ended = true;
+                    } else if state.delivery.ended() {
+                        // A `[DONE]` frame ends the scan.
+                        let steps = state.delivery.end(End::Clean);
+                        state.apply(steps);
                         ended = true;
                     }
                 }
@@ -809,15 +693,15 @@ fn frames(
                         error.scope = FailureScope::Request;
                     }
                     // Go ends apply_patch input before reporting the scan error.
-                    if !state.end_tool_input() {
-                        state.capture.error(&error);
-                        wire::publish_failure(&state.usage, &error);
-                        state.terminal(error);
+                    let steps = state.delivery.end(End::Broken);
+                    if !state.apply(steps) {
+                        state.fail_with(error);
                     }
                     ended = true;
                 }
                 None => {
-                    state.eof();
+                    let steps = state.delivery.end(End::Clean);
+                    state.apply(steps);
                     ended = true;
                 }
             }

@@ -6,6 +6,7 @@
 use std::sync::{Arc, Mutex};
 
 use cpa_core::exec::Caller;
+use cpa_translate::StreamTranslator;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -641,8 +642,7 @@ async fn terminal_errors_flush_pending_frames_first() {
         let lines: ExecStream = futures_util::stream::iter(lines).boxed();
         let out: Vec<_> = frames(
             lines,
-            Box::new(Pending),
-            Format::OpenAIResponse,
+            Shape::OpenAIFrames.stream_with_translator(Format::OpenAIResponse, Some(Box::new(Pending))),
             Default::default(),
             Default::default(),
         )
@@ -667,8 +667,7 @@ async fn claude_target_eof_requires_openai_finish_reason_or_done() {
         let lines = futures_util::stream::iter([Ok(Bytes::from(format!("data: {data}"))), Ok(Bytes::new())]).boxed();
         let out: Vec<_> = frames(
             lines,
-            Box::new(Pending),
-            Format::Claude,
+            Shape::OpenAIFrames.stream_with_translator(Format::Claude, Some(Box::new(Pending))),
             Default::default(),
             Default::default(),
         )
@@ -710,8 +709,7 @@ async fn translation_failures_are_terminal_and_an_early_close_broke_off() {
         futures_util::stream::iter([Ok(Bytes::from_static(b"data: {\"choices\":[]}")), Ok(Bytes::new())]).boxed();
     let out: Vec<_> = frames(
         lines,
-        Box::new(Rejects),
-        Format::OpenAI,
+        Shape::OpenAIFrames.stream_with_translator(Format::OpenAI, Some(Box::new(Rejects))),
         Default::default(),
         Default::default(),
     )
@@ -726,8 +724,7 @@ async fn translation_failures_are_terminal_and_an_early_close_broke_off() {
         futures_util::stream::iter([Ok(Bytes::from_static(b"data: {\"choices\":[]}")), Ok(Bytes::new())]).boxed();
     let out: Vec<_> = frames(
         lines,
-        Box::new(Pending),
-        Format::OpenAIResponse,
+        Shape::OpenAIFrames.stream_with_translator(Format::OpenAIResponse, Some(Box::new(Pending))),
         Default::default(),
         Default::default(),
     )

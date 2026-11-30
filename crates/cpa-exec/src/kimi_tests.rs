@@ -637,11 +637,12 @@ async fn redirect_hop_carries_previous_url_as_referer() {
     assert_eq!(captured[1].body, captured[0].body, "307 resends the body");
 }
 
+use crate::delivery::Shape;
 use crate::kimi_fixture::PatchProbe;
 
 async fn probe(
     lines: Vec<Result<&'static str, ()>>,
-    end: StreamEnd,
+    shape: Shape,
     fail_on_finalize: bool,
 ) -> (Vec<String>, Vec<String>) {
     let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -655,7 +656,8 @@ async fn probe(
         Err(()) => Err(ExecError::local(502, FailureScope::Transport, "scan failed")),
     }))
     .boxed();
-    let out: Vec<String> = translate_lines(upstream, translator, end, Default::default())
+    let delivery = shape.stream_with_translator(Format::OpenAI, Some(translator));
+    let out: Vec<String> = translate_lines(upstream, delivery, Default::default())
         .map(|item| match item {
             Ok(b) => String::from_utf8(b.to_vec()).unwrap(),
             Err(e) => format!("ERR {} {}", e.status, String::from_utf8_lossy(&e.body)),
@@ -671,22 +673,22 @@ async fn apply_patch_failures_end_streams_like_go() {
     let patch = format!("ERR 502 {}", cpa_translate::APPLY_PATCH_UPSTREAM_ERROR);
     // StopApplyPatchStream: the rejected line's frames, the route's flush, then a 502;
     // nothing after (no [DONE], no finish).
-    let (out, log) = probe(vec![Ok("a"), Ok("BAD_PATCH"), Ok("c")], StreamEnd::Chat, false).await;
+    let (out, log) = probe(vec![Ok("a"), Ok("BAD_PATCH"), Ok("c")], Shape::OpenAILines, false).await;
     assert_eq!(out, ["frame a", "frame BAD_PATCH", "flushed", patch.as_str()]);
     assert_eq!(log, ["event a", "event BAD_PATCH"]);
     // EndApplyPatchStream: finalize before [DONE]; a failure there stops with a 502.
-    let (out, log) = probe(vec![Ok("a")], StreamEnd::Chat, true).await;
+    let (out, log) = probe(vec![Ok("a")], Shape::OpenAILines, true).await;
     assert_eq!(out, ["frame a", "response.failed", "flushed", patch.as_str()]);
     assert_eq!(log, ["event a", "finalize"]);
     // Clean Chat end: finalize, a synthetic [DONE], then finish.
-    let (out, log) = probe(vec![Ok("a")], StreamEnd::Chat, false).await;
+    let (out, log) = probe(vec![Ok("a")], Shape::OpenAILines, false).await;
     assert_eq!(out, ["frame a", "frame [DONE]", "finished"]);
     assert_eq!(log, ["event a", "finalize", "event [DONE]", "finish"]);
     // G4f2e5270 reports a scan error before synthesizing completion.
-    let (out, _) = probe(vec![Ok("a"), Err(())], StreamEnd::Chat, false).await;
+    let (out, _) = probe(vec![Ok("a"), Err(())], Shape::OpenAILines, false).await;
     assert_eq!(out, ["frame a", "flushed", "ERR 502 scan failed"]);
     // Native Responses translated for another client: no finalize and no [DONE].
-    let (out, log) = probe(vec![Ok("a")], StreamEnd::Responses, true).await;
+    let (out, log) = probe(vec![Ok("a")], Shape::ResponsesLines, true).await;
     assert_eq!(out, ["frame a", "finished"]);
     assert_eq!(log, ["event a", "finish"]);
 }
@@ -762,7 +764,7 @@ async fn request_capture_matches_go() {
 
 #[tokio::test]
 async fn scanner_failure_never_synthesizes_successful_done() {
-    let (out, log) = probe(vec![Ok("a"), Err(())], StreamEnd::Chat, false).await;
+    let (out, log) = probe(vec![Ok("a"), Err(())], Shape::OpenAILines, false).await;
     assert_eq!(out, ["frame a", "flushed", "ERR 502 scan failed"]);
     assert_eq!(log, ["event a", "finalize"]);
 }

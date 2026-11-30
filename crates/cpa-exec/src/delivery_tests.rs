@@ -42,9 +42,22 @@ fn for_upstream_lists_the_shared_shape_first() {
     assert_eq!(Shape::for_upstream(Format::Gemini)[0], Shape::GeminiPayloads);
     assert_eq!(Shape::for_upstream(Format::Antigravity), [Shape::AntigravityPayloads]);
     assert_eq!(Shape::for_upstream(Format::Interactions)[0], Shape::InteractionsLines);
+    assert_eq!(
+        Shape::for_upstream(Format::OpenAI),
+        [Shape::OpenAIFrames, Shape::OpenAILines]
+    );
+    assert_eq!(Shape::for_upstream(Format::OpenAIResponse), [Shape::ResponsesLines]);
     assert!(Shape::for_upstream(Format::Codex).is_empty());
-    for shape in Shape::for_upstream(Format::Gemini) {
-        assert_eq!(shape.upstream(), Format::Gemini, "{}", shape.name());
+    for upstream in [
+        Format::Gemini,
+        Format::Antigravity,
+        Format::Interactions,
+        Format::OpenAI,
+        Format::OpenAIResponse,
+    ] {
+        for shape in Shape::for_upstream(upstream) {
+            assert_eq!(shape.upstream(), upstream, "{}", shape.name());
+        }
     }
 }
 
@@ -421,5 +434,289 @@ fn interactions_lines_without_a_pair_pass_lines_through() {
     assert_eq!(
         delivery.line(b"data: {}"),
         [Step::Chunk(Source::Event, Bytes::from_static(b"data: {}"))]
+    );
+}
+
+/// A translator whose tool input fails on one event or on finalization.
+#[derive(Default)]
+struct ToolCheck {
+    fail_on: Option<&'static [u8]>,
+    fail_on_finalize: bool,
+    failed: bool,
+}
+
+impl StreamTranslator for ToolCheck {
+    fn event(&mut self, event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        self.failed |= self.fail_on == Some(event);
+        Ok(vec![Bytes::from_static(b"chunk")])
+    }
+
+    fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        Ok(vec![Bytes::from_static(b"finish")])
+    }
+
+    fn finalize_tool_input(&mut self) -> Vec<Bytes> {
+        self.failed |= self.fail_on_finalize;
+        vec![Bytes::from_static(b"finalized")]
+    }
+
+    fn tool_input_failed(&self) -> bool {
+        self.failed
+    }
+}
+
+type Seen = Arc<Mutex<Vec<Vec<u8>>>>;
+
+fn scripted(shape: Shape, client: Format) -> (super::Delivery, Seen) {
+    let script = Script::default();
+    let seen = script.seen.clone();
+    (shape.stream_with_translator(client, Some(Box::new(script))), seen)
+}
+
+fn feed(delivery: &mut super::Delivery, lines: &[&[u8]]) -> Vec<Step> {
+    lines.iter().flat_map(|line| delivery.line(line)).collect()
+}
+
+fn faults(steps: &[Step]) -> Vec<Fault> {
+    steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Fault(fault) => Some(fault.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn compat_translates_each_data_frame_as_one_event() {
+    let (mut delivery, seen) = scripted(Shape::OpenAIFrames, Format::OpenAI);
+    let steps = feed(&mut delivery, &[br#"data: {"a":1}"#, b""]);
+    assert_eq!(sources(&steps), [Source::Event]);
+    assert_eq!(*seen.lock().unwrap(), [b"data: {\"a\":1}\n\n".to_vec()]);
+    for line in [&b"id: 1"[..], b": ping", b"retry: 5", b"garbage", b""] {
+        assert!(delivery.line(line).is_empty(), "{}", String::from_utf8_lossy(line));
+    }
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn compat_done_frame_ends_the_stream() {
+    let (mut delivery, seen) = scripted(Shape::OpenAIFrames, Format::OpenAI);
+    feed(&mut delivery, &[br#"data: {"a":1}"#, b"", b"data: [DONE]"]);
+    assert!(!delivery.ended());
+    assert_eq!(sources(&delivery.line(b"")), [Source::Done]);
+    assert!(delivery.ended());
+    let end = delivery.end(End::Clean);
+    assert_eq!(sources(&end), [Source::Finalize, Source::Finish]);
+    assert!(faults(&end).is_empty(), "{end:?}");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [b"data: {\"a\":1}\n\n".to_vec(), b"data: [DONE]\n\n".to_vec()]
+    );
+}
+
+#[test]
+fn compat_malformed_frames_name_their_text() {
+    let cases: [(&[&[u8]], &str); 4] = [
+        (&[b"event: error", b""], "upstream error event ended without data"),
+        (
+            &[b"data: {}", b"data: [DONE]", b""],
+            "upstream stream ended with incomplete data before [DONE]",
+        ),
+        (
+            &[b"event: error", b"data: [DONE]", b""],
+            "upstream error event ended before [DONE]",
+        ),
+        (
+            &[b"data: {", b""],
+            "upstream stream ended with incomplete SSE data frame",
+        ),
+    ];
+    for (lines, text) in cases {
+        let (mut delivery, _) = scripted(Shape::OpenAIFrames, Format::OpenAI);
+        let steps = feed(&mut delivery, lines);
+        assert_eq!(steps.last(), Some(&Step::Fault(Fault::Malformed(text))), "{text}");
+    }
+    assert_eq!(Fault::Malformed("x").name(), "malformed");
+}
+
+#[test]
+fn compat_error_payloads_carry_status_and_payload() {
+    let (mut delivery, _) = scripted(Shape::OpenAIFrames, Format::OpenAI);
+    assert_eq!(
+        delivery.line(br#"  {"error":1}"#),
+        [Step::Fault(Fault::UpstreamError {
+            status: 502,
+            payload: Bytes::from_static(br#"{"error":1}"#),
+        })]
+    );
+    let (mut delivery, _) = scripted(Shape::OpenAIFrames, Format::OpenAI);
+    let steps = feed(&mut delivery, &[br#"data: {"error":{"status":429}}"#, b""]);
+    assert_eq!(
+        steps,
+        [Step::Fault(Fault::UpstreamError {
+            status: 429,
+            payload: Bytes::from_static(br#"{"error":{"status":429}}"#),
+        })]
+    );
+}
+
+#[test]
+fn compat_eof_without_done_follows_the_client() {
+    let stop: &[&[u8]] = &[br#"data: {"choices":[{"finish_reason":"stop"}]}"#, b""];
+    let open: &[&[u8]] = &[br#"data: {"choices":[{"finish_reason":null}]}"#, b""];
+
+    for client in [Format::OpenAI, Format::Claude] {
+        let (mut delivery, seen) = scripted(Shape::OpenAIFrames, client);
+        feed(&mut delivery, stop);
+        let end = delivery.end(End::Clean);
+        assert_eq!(
+            sources(&end),
+            [Source::Finalize, Source::Done, Source::Finish],
+            "{client:?}"
+        );
+        assert!(faults(&end).is_empty(), "{end:?}");
+        assert_eq!(seen.lock().unwrap().last().unwrap(), b"data: [DONE]\n\n");
+    }
+
+    let (mut delivery, _) = scripted(Shape::OpenAIFrames, Format::OpenAIResponse);
+    feed(&mut delivery, stop);
+    let end = delivery.end(End::Clean);
+    assert_eq!(sources(&end), [Source::Finalize]);
+    assert_eq!(end.last(), Some(&Step::Fault(Fault::MissingFinish)));
+
+    let (mut delivery, _) = scripted(Shape::OpenAIFrames, Format::Claude);
+    feed(&mut delivery, open);
+    let end = delivery.end(End::Clean);
+    assert_eq!(sources(&end), [Source::Finalize]);
+    assert_eq!(end.last(), Some(&Step::Fault(Fault::MissingFinish)));
+}
+
+#[test]
+fn compat_eof_runs_a_pending_frame_only_with_data() {
+    let (mut delivery, _) = scripted(Shape::OpenAIFrames, Format::OpenAI);
+    delivery.line(b"event: error");
+    let end = delivery.end(End::Clean);
+    assert!(faults(&end).is_empty(), "{end:?}");
+    assert_eq!(sources(&end), [Source::Finalize, Source::Done, Source::Finish]);
+
+    let (mut delivery, seen) = scripted(Shape::OpenAIFrames, Format::OpenAI);
+    delivery.line(br#"data: {"a":1}"#);
+    let end = delivery.end(End::Clean);
+    assert_eq!(
+        sources(&end),
+        [Source::Event, Source::Finalize, Source::Done, Source::Finish]
+    );
+    assert_eq!(seen.lock().unwrap()[0], b"data: {\"a\":1}\n\n");
+}
+
+#[test]
+fn compat_broken_end_only_finalizes() {
+    let (mut delivery, _) = scripted(Shape::OpenAIFrames, Format::OpenAIResponse);
+    delivery.line(br#"data: {"a":1}"#);
+    assert_eq!(
+        delivery.end(End::Broken),
+        [Step::Chunk(Source::Finalize, Bytes::from_static(b"finalized"))]
+    );
+}
+
+#[test]
+fn finalize_failures_are_their_own_fault() {
+    assert_eq!(Fault::FinalizeApplyPatch.name(), "apply_patch");
+    for shape in [Shape::OpenAIFrames, Shape::OpenAILines] {
+        let check = ToolCheck {
+            fail_on_finalize: true,
+            ..Default::default()
+        };
+        let mut delivery = shape.stream_with_translator(Format::OpenAI, Some(Box::new(check)));
+        let end = delivery.end(End::Clean);
+        assert_eq!(sources(&end), [Source::Finalize], "{}", shape.name());
+        assert_eq!(
+            end.last(),
+            Some(&Step::Fault(Fault::FinalizeApplyPatch)),
+            "{}",
+            shape.name()
+        );
+    }
+
+    let check = ToolCheck {
+        fail_on: Some(b"data: {\"a\":1}\n\n"),
+        ..Default::default()
+    };
+    let mut delivery = Shape::OpenAIFrames.stream_with_translator(Format::OpenAI, Some(Box::new(check)));
+    let steps = feed(&mut delivery, &[br#"data: {"a":1}"#, b""]);
+    assert_eq!(steps.last(), Some(&Step::Fault(Fault::ApplyPatch)));
+
+    let check = ToolCheck {
+        fail_on: Some(b"{\"a\":1}"),
+        ..Default::default()
+    };
+    let mut delivery = Shape::OpenAILines.stream_with_translator(Format::OpenAI, Some(Box::new(check)));
+    let steps = delivery.line(br#"{"a":1}"#);
+    assert_eq!(sources(&steps), [Source::Event]);
+    assert_eq!(steps.last(), Some(&Step::Fault(Fault::ApplyPatch)));
+}
+
+#[test]
+fn no_tool_check_after_done_or_finish() {
+    let cases: [(Shape, &'static [u8]); 2] = [
+        (Shape::OpenAIFrames, b"data: [DONE]\n\n"),
+        (Shape::OpenAILines, b"[DONE]"),
+    ];
+    for (shape, done) in cases {
+        let check = ToolCheck {
+            fail_on: Some(done),
+            ..Default::default()
+        };
+        let mut delivery = shape.stream_with_translator(Format::OpenAI, Some(Box::new(check)));
+        let end = delivery.end(End::Clean);
+        assert!(faults(&end).is_empty(), "{}: {end:?}", shape.name());
+        assert_eq!(
+            end.last(),
+            Some(&Step::Chunk(Source::Finish, Bytes::from_static(b"finish"))),
+            "{}",
+            shape.name()
+        );
+    }
+}
+
+#[test]
+fn kimi_skips_empty_lines_and_strips_one_blank_line() {
+    let (mut delivery, seen) = scripted(Shape::OpenAILines, Format::OpenAI);
+    assert!(delivery.line(b"").is_empty());
+    let steps = feed(&mut delivery, &[b"a\n\n", b" "]);
+    assert_eq!(sources(&steps), [Source::Event, Source::Event]);
+    assert_eq!(*seen.lock().unwrap(), [b"a".to_vec(), b" ".to_vec()]);
+}
+
+#[test]
+fn kimi_chat_end() {
+    let (mut delivery, seen) = scripted(Shape::OpenAILines, Format::OpenAI);
+    let end = delivery.end(End::Clean);
+    assert_eq!(sources(&end), [Source::Finalize, Source::Done, Source::Finish]);
+    assert_eq!(seen.lock().unwrap().last().unwrap(), b"[DONE]");
+
+    let (mut delivery, _) = scripted(Shape::OpenAILines, Format::OpenAI);
+    assert_eq!(sources(&delivery.end(End::Broken)), [Source::Finalize]);
+}
+
+#[test]
+fn kimi_responses_end() {
+    let (mut delivery, seen) = scripted(Shape::ResponsesLines, Format::OpenAI);
+    assert_eq!(sources(&delivery.line(b"x")), [Source::Event]);
+    assert_eq!(sources(&delivery.end(End::Clean)), [Source::Finish]);
+    assert_eq!(*seen.lock().unwrap(), [b"x".to_vec()]);
+
+    let (mut delivery, _) = scripted(Shape::ResponsesLines, Format::OpenAI);
+    assert!(delivery.end(End::Broken).is_empty());
+}
+
+#[test]
+fn identity_drops_done_and_passes_events() {
+    let mut identity = super::Identity;
+    assert!(identity.event(b"data: [DONE]\n\n").unwrap().is_empty());
+    assert_eq!(
+        identity.event(b"data: {}\n\n").unwrap(),
+        [Bytes::from_static(b"data: {}\n\n")]
     );
 }

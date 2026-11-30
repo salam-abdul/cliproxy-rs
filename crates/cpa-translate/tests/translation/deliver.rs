@@ -76,12 +76,11 @@ pub struct StreamDelivery {
 
 /// The events an executor passes to the stream translator for `sse`.
 ///
-/// - Claude (`cpa-exec/src/translate.rs`) and Codex (`codex.rs` `translate_stream`): each
-///   SSE event as it arrives.
-/// - OpenAI chat (`openai_compat.rs`) and Responses (`kimi.rs`): each line, with a blank
-///   line appended.
+/// Claude (`cpa-exec/src/translate.rs`) and Codex (`codex.rs` `translate_stream`): each
+/// SSE event as it arrives.
 ///
-/// Gemini, Interactions and Antigravity upstreams run through `cpa_exec::delivery`.
+/// Gemini, Interactions, Antigravity, OpenAI and OpenAI Responses upstreams run through
+/// `cpa_exec::delivery`.
 pub fn stream(upstream: Format, sse: &[u8]) -> StreamDelivery {
     let events = sse_events(sse);
     let (events, done) = match upstream {
@@ -95,17 +94,7 @@ pub fn stream(upstream: Format, sse: &[u8]) -> StreamDelivery {
                 .collect(),
             false,
         ),
-        Format::OpenAI | Format::OpenAIResponse => {
-            let text = String::from_utf8_lossy(sse).replace("\r\n", "\n");
-            (
-                text.lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .map(|l| [l.as_bytes(), b"\n\n"].concat())
-                    .collect(),
-                false,
-            )
-        }
-        Format::Gemini | Format::Interactions | Format::Antigravity => {
+        Format::Gemini | Format::Interactions | Format::Antigravity | Format::OpenAI | Format::OpenAIResponse => {
             unreachable!("{upstream:?} streams run through cpa_exec::delivery")
         }
     };

@@ -207,6 +207,7 @@ fn render(steps: Vec<Step>, out: &mut Vec<u8>) -> bool {
 fn shown_fault(fault: &Fault) -> Vec<u8> {
     match fault {
         Fault::Translate(e) => format!("<error: {e}>\n").into_bytes(),
+        Fault::Malformed(text) => format!("<fault: malformed: {text}>\n").into_bytes(),
         fault => format!("<fault: {}>\n", fault.name()).into_bytes(),
     }
 }
@@ -214,7 +215,9 @@ fn shown_fault(fault: &Fault) -> Vec<u8> {
 /// The stream translator driven through `shape`, with the input its executor reads:
 /// scanned lines, Antigravity's joined payloads (grounding resolution is not exercised),
 /// AI Studio's relay chunk (the whole fixture), or Devin's events (each SSE event's data
-/// payload). Input stops at the first fault, as the executor's stream does.
+/// payload). Input stops at the first fault, and once the shape ended the stream itself
+/// (an OpenAI-compatible `[DONE]` frame), as the executor's stream does. Kimi's
+/// apply_patch Responses bridge is not modeled: no fixture asks for apply_patch.
 fn run_shape(shape: Shape, client: Format, ctx: &ResponseCtx<'_>, sse: &[u8]) -> Vec<u8> {
     let mut delivery = shape.stream(client, ctx);
     let inputs: Vec<Vec<u8>> = match shape {
@@ -242,6 +245,9 @@ fn run_shape(shape: Shape, client: Format, ctx: &ResponseCtx<'_>, sse: &[u8]) ->
         }
         if render(delivery.line(input), &mut out) {
             return out;
+        }
+        if delivery.ended() {
+            break;
         }
     }
     render(delivery.end(End::Clean), &mut out);
