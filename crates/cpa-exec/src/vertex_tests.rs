@@ -635,6 +635,28 @@ async fn sends_mark_the_round_trip_and_the_first_body_byte() {
     }
 }
 
+/// The client's `alt` is query-escaped into the upstream URL, so an `&` in it cannot
+/// add upstream query parameters.
+#[tokio::test]
+async fn alt_is_escaped_into_the_upstream_query() {
+    let s = scenario("key_generate_alias_headers");
+    let plain = Capture::start(vec![s["replies"][0].clone()], false).await;
+    let cfg = Config::parse(
+        &s["config"]
+            .as_str()
+            .unwrap_or_default()
+            .replace("UPSTREAM", &plain.addr),
+    )
+    .unwrap();
+    let cred = credential(s, &cfg, &plain.addr, "127.0.0.1:9");
+    let mut req = request(s);
+    req.alt = Some("json&key=x#frag".to_owned());
+    let _ = crate::gemini::tests::answer_outcome(VertexExecutor::default().execute(&cred, req, &cfg).await).await;
+    let sent = String::from_utf8(plain.requests.lock().unwrap()[0].clone()).unwrap();
+    let line = sent.lines().next().unwrap();
+    assert!(line.contains(":generateContent?$alt=json%26key%3Dx%23frag "), "{line}");
+}
+
 /// `-vertex-import` leaves the service account's private key readable by the owner
 /// only, also when it replaces an earlier import whose file others could read.
 #[cfg(unix)]

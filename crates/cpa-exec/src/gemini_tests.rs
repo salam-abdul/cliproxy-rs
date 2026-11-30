@@ -1070,3 +1070,19 @@ async fn sends_mark_the_round_trip_and_the_first_body_byte() {
         .await;
     }
 }
+
+/// The client's `alt` is query-escaped into the upstream URL, so an `&` in it cannot
+/// add upstream query parameters.
+#[tokio::test]
+async fn alt_is_escaped_into_the_upstream_query() {
+    let s = scenario("gen_alt_json");
+    let mock = Mock::start(&s["upstream"]).await;
+    let cfg = Config::parse(&s["config"].as_str().unwrap_or_default().replace("UPSTREAM", &mock.addr)).unwrap();
+    let cred = credential(s, &cfg, &mock.addr);
+    let mut req = request(s);
+    req.alt = Some("json&key=x#frag".to_owned());
+    let _ = answer_outcome(GeminiExecutor::default().execute(&cred, req, &cfg).await).await;
+    let sent = mock.request().unwrap();
+    let line = sent.lines().next().unwrap();
+    assert!(line.contains(":generateContent?$alt=json%26key%3Dx%23frag "), "{line}");
+}

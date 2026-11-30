@@ -425,7 +425,7 @@ impl VertexExecutor {
         match (req.stream, g::alt(req)) {
             (true, _) if imagen => {}
             (true, None) => url.push_str("?alt=sse"),
-            (_, Some(alt)) => url.push_str(&format!("?$alt={alt}")),
+            (_, Some(alt)) => url.push_str(&format!("?$alt={}", cpa_core::config::go_url::query_escape(alt))),
             (false, None) => {}
         }
         body = payload::delete(body, "session_id");
