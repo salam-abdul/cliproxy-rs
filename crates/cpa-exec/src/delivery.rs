@@ -155,6 +155,8 @@ impl Shape {
             Format::Gemini => &[Shape::GeminiPayloads, Shape::GeminiRawLines, Shape::GeminiWholeFrames],
             Format::Antigravity => &[Shape::AntigravityPayloads],
             Format::Interactions => &[Shape::InteractionsLines, Shape::InteractionsEvents],
+            Format::OpenAI => &[Shape::OpenAIFrames, Shape::OpenAILines],
+            Format::OpenAIResponse => &[Shape::ResponsesLines],
             _ => &[],
         }
     }

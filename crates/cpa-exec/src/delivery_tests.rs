@@ -42,9 +42,22 @@ fn for_upstream_lists_the_shared_shape_first() {
     assert_eq!(Shape::for_upstream(Format::Gemini)[0], Shape::GeminiPayloads);
     assert_eq!(Shape::for_upstream(Format::Antigravity), [Shape::AntigravityPayloads]);
     assert_eq!(Shape::for_upstream(Format::Interactions)[0], Shape::InteractionsLines);
+    assert_eq!(
+        Shape::for_upstream(Format::OpenAI),
+        [Shape::OpenAIFrames, Shape::OpenAILines]
+    );
+    assert_eq!(Shape::for_upstream(Format::OpenAIResponse), [Shape::ResponsesLines]);
     assert!(Shape::for_upstream(Format::Codex).is_empty());
-    for shape in Shape::for_upstream(Format::Gemini) {
-        assert_eq!(shape.upstream(), Format::Gemini, "{}", shape.name());
+    for upstream in [
+        Format::Gemini,
+        Format::Antigravity,
+        Format::Interactions,
+        Format::OpenAI,
+        Format::OpenAIResponse,
+    ] {
+        for shape in Shape::for_upstream(upstream) {
+            assert_eq!(shape.upstream(), upstream, "{}", shape.name());
+        }
     }
 }
 
