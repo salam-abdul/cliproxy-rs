@@ -460,7 +460,7 @@ impl VertexExecutor {
             if imagen_wire {
                 data = imagen_response(&data, &base_model);
             }
-            let out = g::translate_non_stream(req, Shape::GeminiRawLines, &body, &data)?;
+            let out = g::translate_non_stream(req, Format::Gemini, &body, &data)?;
             return Ok(ExecResponse {
                 status: 200,
                 headers: response_headers,

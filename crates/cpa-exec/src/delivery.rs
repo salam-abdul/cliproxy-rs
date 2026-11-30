@@ -197,9 +197,11 @@ impl Shape {
 
     /// A delivery for `client` with the registered translator, built with this shape's
     /// options, or without a registered pair one that passes each event through (Go's
-    /// `TranslateStream` fallback; [`Identity`] for OpenAI-compatible frames,
-    /// [`PassThrough`] for xAI). Devin, Kimi, Codex, Meta and Claude translate nothing
-    /// without a pair, and Devin frames events itself for an Interactions client.
+    /// `TranslateStream` fallback; [`Identity`] for OpenAI-compatible frames). The Devin,
+    /// Kimi and Codex shapes need a pair, which their executors check for first (Meta and
+    /// Claude build with [`Shape::stream_with_translator`]); without one the stream ends
+    /// with [`Fault::Translate`] instead of passing nothing. Devin frames events itself
+    /// for an Interactions client.
     pub fn stream(self, client: Format, ctx: &ResponseCtx<'_>) -> Delivery {
         if self == Shape::InteractionsEvents && client == Format::Interactions {
             return self.stream_with_translator(client, None);
@@ -218,9 +220,14 @@ impl Shape {
             | Shape::ResponsesLines
             | Shape::CodexEvents
             | Shape::MetaLines
-            | Shape::ClaudeEvents => None,
+            | Shape::ClaudeEvents => Some(Box::new(NotRegistered)),
             Shape::OpenAIFrames => Some(Box::new(Identity)),
-            Shape::XaiLines => Some(Box::new(PassThrough)),
+            // Every line as one chunk, `[DONE]` included (Go's `TranslateStream` returns the
+            // line).
+            Shape::XaiLines => Some(Box::new(Unregistered(StreamOptions {
+                whole_events: true,
+                ..Default::default()
+            }))),
             _ => Some(Box::new(Unregistered(options))),
         }
     }
@@ -231,11 +238,12 @@ impl Shape {
             shape: self,
             client,
             translator,
-            saw_finish: false,
-            frame: Vec::new(),
-            event: String::new(),
-            data: Vec::new(),
-            seen_done: false,
+            state: match self {
+                Shape::GeminiPayloads | Shape::GeminiRawLines => ShapeState::Finish(false),
+                Shape::InteractionsLines => ShapeState::Frame(Vec::new()),
+                Shape::OpenAIFrames => ShapeState::OpenAI(OpenAIFrames::default()),
+                _ => ShapeState::None,
+            },
         }
     }
 }
@@ -259,18 +267,32 @@ pub struct Delivery {
     shape: Shape,
     client: Format,
     translator: Option<Box<dyn StreamTranslator>>,
+    state: ShapeState,
+}
+
+/// Stream state that only some shapes keep; the shape picks its variant.
+enum ShapeState {
+    None,
     /// Gemini and Vertex: a line carried a finish signal (`geminiStreamHasFinishSignal`).
-    /// OpenAI frames: a choice carried a `finish_reason`.
-    saw_finish: bool,
+    Finish(bool),
     /// Interactions lines: Go's frame, whose payload each blank line and the end hand to
     /// the usage reporter (emitFrame's observation).
-    frame: Vec<u8>,
-    /// OpenAI frames: the pending frame's event name and data lines.
+    Frame(Vec<u8>),
+    OpenAI(OpenAIFrames),
+}
+
+/// The OpenAI-compatible frame loop's state.
+#[derive(Default)]
+struct OpenAIFrames {
+    /// The pending frame's event name and data lines.
     event: String,
     data: Vec<Vec<u8>>,
-    /// OpenAI frames: a `[DONE]` frame went through the translator, which ends the
-    /// stream (see [`Delivery::ended`]).
+    /// A choice carried a `finish_reason`.
+    saw_finish: bool,
+    /// A `[DONE]` frame went through the translator.
     seen_done: bool,
+    /// A `[DONE]` frame ended the stream (see [`Delivery::ended`]).
+    ended: bool,
 }
 
 impl Delivery {
@@ -278,9 +300,12 @@ impl Delivery {
     /// depending on the shape.
     pub fn line(&mut self, input: &[u8]) -> Vec<Step> {
         let mut steps = Vec::new();
+        if self.ended() {
+            return steps;
+        }
         match self.shape {
             Shape::GeminiPayloads => {
-                self.saw_finish |= crate::gemini::gemini_stream_has_finish_signal(input);
+                self.note_finish(input);
                 let filtered = crate::gemini_stream::filter_sse_usage_metadata(input);
                 // Go observes the response model on the raw line and usage on the
                 // filtered payload; the filter only drops non-terminal usageMetadata,
@@ -293,7 +318,7 @@ impl Delivery {
             Shape::GeminiRawLines => {
                 // Go's reporter sees each raw line (model and usage, unfiltered).
                 steps.push(Step::Observe(Observed::Line, Bytes::copy_from_slice(input)));
-                self.saw_finish |= crate::gemini::gemini_stream_has_finish_signal(input);
+                self.note_finish(input);
                 self.translate(&line_event(input), Source::Event, &mut steps);
             }
             Shape::AntigravityPayloads => self.antigravity_payload(input, &mut steps),
@@ -309,11 +334,11 @@ impl Delivery {
             Shape::InteractionsLines => {
                 if input.trim_ascii().is_empty() {
                     self.report_frame(&mut steps);
-                } else {
-                    if !self.frame.is_empty() {
-                        self.frame.push(b'\n');
+                } else if let ShapeState::Frame(frame) = &mut self.state {
+                    if !frame.is_empty() {
+                        frame.push(b'\n');
                     }
-                    self.frame.extend_from_slice(input);
+                    frame.extend_from_slice(input);
                 }
                 self.translate(&line_event(input), Source::Event, &mut steps);
             }
@@ -384,7 +409,9 @@ impl Delivery {
     /// input failed.
     pub fn close_group(&mut self) -> Vec<Step> {
         let mut steps = Vec::new();
-        self.checked(&mut steps);
+        if !self.ended() {
+            self.checked(&mut steps);
+        }
         steps
     }
 
@@ -393,16 +420,17 @@ impl Delivery {
         self.translator.as_ref().is_some_and(|t| t.tool_input_failed())
     }
 
-    /// True once the shape ended the stream itself (an OpenAI-compatible `[DONE]` frame).
-    /// The caller stops reading and runs [`Delivery::end`] with [`End::Clean`].
+    /// True once the shape ended the stream itself: an OpenAI-compatible `[DONE]` frame
+    /// ran the clean end in the batch that carried it, or its translation faulted. The
+    /// caller stops reading; every later call returns no steps.
     pub fn ended(&self) -> bool {
-        self.seen_done
+        matches!(&self.state, ShapeState::OpenAI(frames) if frames.ended)
     }
 
     /// [`Shape::GeminiWholeFrames`]: a whole relay HTTP response, then the clean end.
     pub fn whole(&mut self, payload: &[u8]) -> Vec<Step> {
         let mut steps = Vec::new();
-        if !self.translate(payload, Source::Event, &mut steps) {
+        if !self.ended() && !self.translate(payload, Source::Event, &mut steps) {
             steps.extend(self.end(End::Clean));
         }
         steps
@@ -423,8 +451,9 @@ impl Delivery {
     /// before more chunks. An Interactions client gets `data: [DONE]` instead. A broken
     /// end only finalizes, and the executor may still send events after it.
     ///
-    /// OpenAI frames: a clean end processes a pending frame that has data unless `[DONE]`
-    /// was seen, then finalizes; without `[DONE]`, a Responses client, or a Claude client
+    /// OpenAI frames: a `[DONE]` frame runs this clean end itself (see
+    /// [`Delivery::ended`]). A clean end processes a pending frame that has data, then
+    /// finalizes; without `[DONE]`, a Responses client, or a Claude client
     /// whose stream carried no `finish_reason`, gets [`Fault::MissingFinish`] and every
     /// other client a synthetic `data: [DONE]`; then the final flush. Kimi chat lines: a
     /// clean end finalizes, then sends `[DONE]` and the final flush. Both shapes' broken
@@ -438,12 +467,15 @@ impl Delivery {
     /// tool-input check.
     pub fn end(&mut self, end: End) -> Vec<Step> {
         let mut steps = Vec::new();
+        if self.ended() {
+            return steps;
+        }
         match (self.shape, end) {
             (Shape::GeminiPayloads | Shape::GeminiRawLines, End::Broken) => {
                 self.finalize(&mut steps);
             }
             (Shape::GeminiPayloads | Shape::GeminiRawLines, End::Clean) => {
-                if self.client == Format::Claude && !self.saw_finish {
+                if self.client == Format::Claude && !self.saw_finish() {
                     if !self.finalize(&mut steps) {
                         steps.push(Step::Fault(Fault::MissingFinish));
                     }
@@ -545,10 +577,15 @@ impl Delivery {
         let line = go_trim_space(input);
         if line.is_empty() {
             self.openai_frame(steps);
-        } else if let Some(rest) = line.strip_prefix(b"data:") {
-            self.data.push(go_trim_space(rest).to_vec());
+            return;
+        }
+        let ShapeState::OpenAI(frames) = &mut self.state else {
+            return;
+        };
+        if let Some(rest) = line.strip_prefix(b"data:") {
+            frames.data.push(go_trim_space(rest).to_vec());
         } else if let Some(rest) = line.strip_prefix(b"event:") {
-            self.event = String::from_utf8_lossy(go_trim_space(rest)).into_owned();
+            frames.event = String::from_utf8_lossy(go_trim_space(rest)).into_owned();
         } else if line.starts_with(b"{") || line.starts_with(b"[") {
             steps.push(Step::Fault(Fault::UpstreamError {
                 status: 502,
@@ -560,8 +597,11 @@ impl Delivery {
     /// `processFrame`: the pending OpenAI-compatible frame; true once the stream must
     /// stop.
     fn openai_frame(&mut self, steps: &mut Vec<Step>) -> bool {
-        let event = std::mem::take(&mut self.event);
-        let data = std::mem::take(&mut self.data);
+        let ShapeState::OpenAI(frames) = &mut self.state else {
+            return false;
+        };
+        let event = std::mem::take(&mut frames.event);
+        let data = std::mem::take(&mut frames.data);
         let mut fault = |fault| {
             steps.push(Step::Fault(fault));
             true
@@ -590,31 +630,40 @@ impl Delivery {
                     payload: Bytes::copy_from_slice(payload),
                 });
             }
-            self.saw_finish |= gj::get(payload, "choices")
+            frames.saw_finish |= gj::get(payload, "choices")
                 .array()
                 .iter()
                 .any(|choice| !go_trim_space(&choice.get("finish_reason").bytes()).is_empty());
         }
         let source = if done { Source::Done } else { Source::Event };
-        if self.translate(&[&b"data: "[..], payload, b"\n\n"].concat(), source, steps) {
-            return true;
+        let failed = self.translate(&[&b"data: "[..], payload, b"\n\n"].concat(), source, steps);
+        if !done {
+            return failed;
         }
-        if done {
-            self.seen_done = true;
+        if let ShapeState::OpenAI(frames) = &mut self.state {
+            frames.seen_done = !failed;
+            frames.ended = true;
         }
-        false
+        if !failed {
+            self.openai_end(steps);
+        }
+        true
     }
 
     /// The OpenAI-compatible clean end (see [`Delivery::end`]).
     fn openai_end(&mut self, steps: &mut Vec<Step>) {
-        if !self.seen_done && !self.data.is_empty() && self.openai_frame(steps) {
+        let (seen_done, pending) = match &self.state {
+            ShapeState::OpenAI(frames) => (frames.seen_done, !frames.data.is_empty()),
+            _ => (false, false),
+        };
+        if !seen_done && pending && self.openai_frame(steps) {
             return;
         }
         if self.finalize(steps) {
             return;
         }
-        if !self.seen_done {
-            if self.client == Format::OpenAIResponse || (self.client == Format::Claude && !self.saw_finish) {
+        if !seen_done {
+            if self.client == Format::OpenAIResponse || (self.client == Format::Claude && !self.saw_finish()) {
                 steps.push(Step::Fault(Fault::MissingFinish));
                 return;
             }
@@ -627,10 +676,30 @@ impl Delivery {
 
     /// emitFrame's `ObserveResponseModel(payload)` and `ParseInteractionsStreamUsage`.
     fn report_frame(&mut self, steps: &mut Vec<Step>) {
-        let payload = cpa_translate::stream::interactions_frame_payload(&self.frame);
-        self.frame.clear();
+        let ShapeState::Frame(frame) = &mut self.state else {
+            return;
+        };
+        let payload = cpa_translate::stream::interactions_frame_payload(frame);
+        frame.clear();
         if !payload.is_empty() {
             steps.push(Step::Observe(Observed::Line, Bytes::from(payload)));
+        }
+    }
+
+    /// Gemini and Vertex: records a line's finish signal.
+    fn note_finish(&mut self, line: &[u8]) {
+        if let ShapeState::Finish(seen) = &mut self.state {
+            *seen |= crate::gemini::gemini_stream_has_finish_signal(line);
+        }
+    }
+
+    /// Whether the upstream signalled its finish: a Gemini finish signal or an
+    /// OpenAI-compatible `finish_reason`.
+    fn saw_finish(&self) -> bool {
+        match &self.state {
+            ShapeState::Finish(seen) => *seen,
+            ShapeState::OpenAI(frames) => frames.saw_finish,
+            ShapeState::None | ShapeState::Frame(_) => false,
         }
     }
 
@@ -781,8 +850,9 @@ pub(crate) fn line_event(line: &[u8]) -> Vec<u8> {
 
 /// Go's `TranslateStream` without a registered transform: the payload as one chunk.
 /// The Gemini, Antigravity, Vertex, AI Studio and Interactions-lines shapes use it when no
-/// pair is registered (today a Codex client of a Gemini upstream). Executors that pass scanned lines as line events get the line back
-/// without the terminator.
+/// pair is registered (today a Codex client of a Gemini upstream), and xAI with whole
+/// events. Executors that pass scanned lines as line events get the line back without the
+/// terminator.
 #[derive(Default)]
 pub(crate) struct Unregistered(pub(crate) StreamOptions);
 
@@ -804,6 +874,24 @@ impl StreamTranslator for Unregistered {
     }
 }
 
+/// The translator of a shape that needs a registered pair when none is: every event and
+/// the final flush fail, so the stream ends with an error instead of empty.
+struct NotRegistered;
+
+impl StreamTranslator for NotRegistered {
+    fn event(&mut self, _event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        Err(not_registered())
+    }
+
+    fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        Err(not_registered())
+    }
+}
+
+fn not_registered() -> cpa_translate::Error {
+    cpa_translate::Error("response translation pair is not registered".into())
+}
+
 /// Same-format passthrough when no pair is registered: one `data:` event per frame.
 pub(crate) struct Identity;
 
@@ -823,18 +911,4 @@ impl StreamTranslator for Identity {
 
 #[cfg(test)]
 #[path = "delivery_tests.rs"]
-mod tests;
-
-/// xAI without a registered pair: every event as one chunk, `[DONE]` included (Go's
-/// `TranslateStream` returns the line).
-pub(crate) struct PassThrough;
-
-impl StreamTranslator for PassThrough {
-    fn event(&mut self, event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
-        Ok(vec![Bytes::copy_from_slice(event)])
-    }
-
-    fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
-        Ok(Vec::new())
-    }
-}
+pub(crate) mod tests;

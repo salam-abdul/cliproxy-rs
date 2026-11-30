@@ -375,16 +375,16 @@ fn identifier(credential: &Credential) -> &'static str {
     }
 }
 
-/// `TranslateNonStream`: the non-stream translation of the shape's upstream format, with
-/// Go's answer to an empty or failed one; then Responses usage details.
+/// `TranslateNonStream`: the non-stream translation of an `upstream` body, with Go's
+/// answer to an empty or failed one; then Responses usage details.
 pub(crate) fn translate_non_stream(
     req: &ExecRequest,
-    shape: Shape,
+    upstream: Format,
     translated: &[u8],
     data: &[u8],
 ) -> Result<Bytes, ExecError> {
     let response = req.response_format;
-    let mut out = crate::delivery::body(response, shape.upstream(), &response_ctx(req, translated), data)
+    let mut out = crate::delivery::body(response, upstream, &response_ctx(req, translated), data)
         .map_err(|_| crate::upstream::apply_patch_error())?;
     if response == Format::OpenAIResponse {
         out = crate::openai_compat_payload::ensure_responses_usage_details(&out);
@@ -479,7 +479,7 @@ impl GeminiExecutor {
         if !req.stream {
             let data = read_captured(capture, upstream, usize::MAX).await?;
             req.usage.response_body(to, &data);
-            let out = translate_non_stream(req, Shape::GeminiPayloads, &body, &data)?;
+            let out = translate_non_stream(req, Format::Gemini, &body, &data)?;
             return Ok(ExecResponse {
                 status: 200,
                 headers: response_headers,
@@ -558,7 +558,7 @@ impl GeminiExecutor {
         if !req.stream {
             let (response_headers, data) = read_then_check(capture, upstream).await?;
             req.usage.response_body(to, &data);
-            let out = translate_non_stream(req, Shape::InteractionsLines, &body, &data)?;
+            let out = translate_non_stream(req, Format::Interactions, &body, &data)?;
             return Ok(ExecResponse {
                 status: 200,
                 headers: response_headers,

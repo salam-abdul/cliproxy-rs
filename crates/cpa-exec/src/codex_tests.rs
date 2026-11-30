@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::codex_testkit::{Captured, GO, Mock, Recorded, Reply, Tap, Wiretap};
+use crate::delivery::tests::RejectsOn;
 use cpa_core::exec::Caller;
 use serde_json::Value;
 use std::path::Path;
@@ -1498,27 +1499,6 @@ async fn split_sse_events_spend_the_bootstrap_budget() {
                 serde_json::json!([{"key_at_boundary": 123}, {"key_after_boundary": 456}])
             );
         }
-    }
-}
-
-/// Echoes each event; tool input fails on the event equal to `reject`.
-struct RejectsOn {
-    reject: &'static [u8],
-    failed: bool,
-}
-
-impl cpa_translate::StreamTranslator for RejectsOn {
-    fn event(&mut self, event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
-        self.failed |= event == self.reject;
-        Ok(vec![Bytes::copy_from_slice(event)])
-    }
-
-    fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
-        Ok(Vec::new())
-    }
-
-    fn tool_input_failed(&self) -> bool {
-        self.failed
     }
 }
 

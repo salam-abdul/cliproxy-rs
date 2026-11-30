@@ -564,11 +564,14 @@ fn compat_done_frame_ends_the_stream() {
     let (mut delivery, seen) = scripted(Shape::OpenAIFrames, Format::OpenAI);
     feed(&mut delivery, &[br#"data: {"a":1}"#, b"", b"data: [DONE]"]);
     assert!(!delivery.ended());
-    assert_eq!(sources(&delivery.line(b"")), [Source::Done]);
+    let done = delivery.line(b"");
+    assert_eq!(sources(&done), [Source::Done, Source::Finalize, Source::Finish]);
+    assert!(faults(&done).is_empty(), "{done:?}");
     assert!(delivery.ended());
-    let end = delivery.end(End::Clean);
-    assert_eq!(sources(&end), [Source::Finalize, Source::Finish]);
-    assert!(faults(&end).is_empty(), "{end:?}");
+    assert!(delivery.line(br#"data: {"b":2}"#).is_empty());
+    assert!(delivery.line(b"").is_empty());
+    assert!(delivery.end(End::Clean).is_empty());
+    assert!(delivery.end(End::Broken).is_empty());
     assert_eq!(
         *seen.lock().unwrap(),
         [b"data: {\"a\":1}\n\n".to_vec(), b"data: [DONE]\n\n".to_vec()]
@@ -650,6 +653,48 @@ fn compat_eof_without_done_follows_the_client() {
     let end = delivery.end(End::Clean);
     assert_eq!(sources(&end), [Source::Finalize]);
     assert_eq!(end.last(), Some(&Step::Fault(Fault::MissingFinish)));
+}
+
+#[test]
+fn compat_done_frame_end_fault_still_ends_the_stream() {
+    let check = ToolCheck {
+        fail_on_finalize: true,
+        ..Default::default()
+    };
+    let mut delivery = Shape::OpenAIFrames.stream_with_translator(Format::OpenAI, Some(Box::new(check)));
+    let done = feed(&mut delivery, &[b"data: [DONE]", b""]);
+    assert_eq!(sources(&done), [Source::Done, Source::Finalize]);
+    assert_eq!(faults(&done), [Fault::FinalizeApplyPatch]);
+    assert!(delivery.ended());
+    assert!(delivery.end(End::Clean).is_empty());
+}
+
+#[test]
+fn compat_done_frame_translate_error_ends_the_stream() {
+    let script = Script {
+        fail_on: Some(b"data: [DONE]\n\n"),
+        ..Default::default()
+    };
+    let mut delivery = Shape::OpenAIFrames.stream_with_translator(Format::OpenAI, Some(Box::new(script)));
+    let done = feed(&mut delivery, &[b"data: [DONE]", b""]);
+    assert!(sources(&done).is_empty(), "{done:?}");
+    assert_eq!(
+        faults(&done),
+        [Fault::Translate(cpa_translate::Error("bad event".into()))]
+    );
+    assert!(delivery.ended());
+    assert!(delivery.end(End::Clean).is_empty());
+}
+
+#[test]
+fn compat_done_frame_pending_at_eof_ends_the_stream() {
+    let (mut delivery, seen) = scripted(Shape::OpenAIFrames, Format::OpenAI);
+    feed(&mut delivery, &[br#"data: {"a":1}"#, b"", b"data: [DONE]"]);
+    let end = delivery.end(End::Clean);
+    assert_eq!(sources(&end), [Source::Done, Source::Finalize, Source::Finish]);
+    assert!(faults(&end).is_empty(), "{end:?}");
+    assert!(delivery.ended());
+    assert_eq!(seen.lock().unwrap().last().unwrap(), b"data: [DONE]\n\n");
 }
 
 #[test]
@@ -926,4 +971,58 @@ fn xai_without_a_pair_passes_every_line_through() {
     let mut delivery = Shape::XaiLines.stream(Format::Codex, &ctx());
     assert_eq!(chunks(&delivery.line(b"data: [DONE]")), [&b"data: [DONE]"[..]]);
     assert!(delivery.end(End::Clean).is_empty());
+}
+
+#[test]
+fn shapes_that_need_a_pair_fault_without_one() {
+    let missing = || {
+        Fault::Translate(cpa_translate::Error(
+            "response translation pair is not registered".into(),
+        ))
+    };
+    for shape in [
+        Shape::InteractionsEvents,
+        Shape::OpenAILines,
+        Shape::ResponsesLines,
+        Shape::CodexEvents,
+        Shape::MetaLines,
+        Shape::ClaudeEvents,
+    ] {
+        assert!(
+            cpa_translate::pair(Format::Codex, shape.upstream()).is_none(),
+            "{shape:?}"
+        );
+        let mut delivery = shape.stream(Format::Codex, &ctx());
+        assert_eq!(faults(&delivery.line(b"data: {}\n\n")), [missing()], "{shape:?} line");
+        let mut delivery = shape.stream(Format::Codex, &ctx());
+        // Devin's clean end flushes even after its `[DONE]` faulted, so it can fault twice.
+        assert_eq!(
+            faults(&delivery.end(End::Clean)).first(),
+            Some(&missing()),
+            "{shape:?} end"
+        );
+    }
+    let mut devin = Shape::InteractionsEvents.stream(Format::Interactions, &ctx());
+    assert!(faults(&devin.line(b"{}")).is_empty());
+}
+
+/// Echoes each event; tool input fails on the event equal to `reject`.
+pub(crate) struct RejectsOn {
+    pub(crate) reject: &'static [u8],
+    pub(crate) failed: bool,
+}
+
+impl StreamTranslator for RejectsOn {
+    fn event(&mut self, event: &[u8]) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        self.failed |= event == self.reject;
+        Ok(vec![Bytes::copy_from_slice(event)])
+    }
+
+    fn finish(&mut self) -> Result<Vec<Bytes>, cpa_translate::Error> {
+        Ok(Vec::new())
+    }
+
+    fn tool_input_failed(&self) -> bool {
+        self.failed
+    }
 }
