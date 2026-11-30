@@ -451,7 +451,7 @@ impl GeminiExecutor {
         };
         let mut url = format!("{}/{API_VERSION}/models/{base_model}:{action}", base_url(credential));
         match alt(req) {
-            Some(alt) => url.push_str(&format!("?$alt={alt}")),
+            Some(alt) => url.push_str(&format!("?$alt={}", cpa_core::config::go_url::query_escape(alt))),
             None if req.stream => url.push_str("?alt=sse"),
             None => {}
         }
