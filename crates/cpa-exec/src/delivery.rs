@@ -334,9 +334,9 @@ impl Delivery {
     /// final flush; a Claude client whose stream carried no finish signal gets
     /// [`Fault::MissingFinish`] instead. A broken end only finalizes.
     ///
-    /// Antigravity: as Gemini, without the finish-signal rule. AI Studio: finalization,
-    /// then the final flush. Interactions lines, either way: the pending frame (Go's
-    /// final emitFrame), then finalization and the final flush.
+    /// Antigravity: as Gemini, without the finish-signal rule. AI Studio: as Antigravity,
+    /// with a broken end that also runs the final flush. Interactions lines, either way:
+    /// the pending frame (Go's final emitFrame), then finalization and the final flush.
     ///
     /// Devin events: a clean end sends `[DONE]` and the final flush without finalizing,
     /// and runs the flush even after a `[DONE]` fault, so its steps may hold a fault
@@ -370,10 +370,10 @@ impl Delivery {
             (Shape::AntigravityPayloads, End::Broken) => {
                 self.finalize(&mut steps);
             }
-            (Shape::AntigravityPayloads, End::Clean) => {
+            (Shape::AntigravityPayloads | Shape::GeminiWholeFrames, End::Clean) => {
                 self.end_with_done(b"[DONE]", &mut steps);
             }
-            (Shape::GeminiWholeFrames, _) => {
+            (Shape::GeminiWholeFrames, End::Broken) => {
                 let _ = self.finalize(&mut steps) || self.finish(&mut steps);
             }
             (Shape::InteractionsLines, _) => {

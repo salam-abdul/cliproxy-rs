@@ -305,22 +305,49 @@ fn an_http_response_is_translated_unfiltered() {
     let seen = script.seen.clone();
     let mut delivery = Shape::GeminiWholeFrames.stream_with_translator(Format::OpenAI, Some(Box::new(script)));
     let steps = delivery.whole(PAYLOAD);
-    assert_eq!(*seen.lock().unwrap(), [PAYLOAD.to_vec()]);
+    assert_eq!(*seen.lock().unwrap(), [PAYLOAD.to_vec(), b"[DONE]".to_vec()]);
     assert!(observed(&steps).is_empty());
-    assert_eq!(sources(&steps), [Source::Event, Source::Finalize, Source::Finish]);
+    assert_eq!(
+        sources(&steps),
+        [Source::Event, Source::Finalize, Source::Done, Source::Finish]
+    );
 }
 
 #[test]
-fn an_ai_studio_end_finalizes_and_finishes() {
-    for end in [End::Clean, End::Broken] {
-        let mut delivery =
-            Shape::GeminiWholeFrames.stream_with_translator(Format::Claude, Some(Box::new(Script::default())));
-        assert_eq!(
-            sources(&delivery.end(end)),
-            [Source::Finalize, Source::Finish],
-            "{end:?}"
-        );
+fn only_a_clean_ai_studio_end_sends_done() {
+    for (end, want_sources, want_seen) in [
+        (
+            End::Clean,
+            &[Source::Finalize, Source::Done, Source::Finish][..],
+            &[b"[DONE]".to_vec()][..],
+        ),
+        (End::Broken, &[Source::Finalize, Source::Finish][..], &[][..]),
+    ] {
+        let script = Script::default();
+        let seen = script.seen.clone();
+        let mut delivery = Shape::GeminiWholeFrames.stream_with_translator(Format::Claude, Some(Box::new(script)));
+        assert_eq!(sources(&delivery.end(end)), want_sources, "{end:?}");
+        assert_eq!(*seen.lock().unwrap(), want_seen, "{end:?}");
     }
+}
+
+#[test]
+fn an_ai_studio_http_response_ends_a_claude_message() {
+    let mut delivery = Shape::GeminiWholeFrames.stream(Format::Claude, &ctx());
+    let steps = delivery.whole(GEMINI_TEXT);
+    let done: Vec<&Bytes> = steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Chunk(Source::Done, chunk) => Some(chunk),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        done,
+        [&Bytes::from_static(
+            b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n\n"
+        )]
+    );
 }
 
 #[test]
