@@ -602,8 +602,14 @@ impl AntigravityExecutor {
                 "antigravity auth missing project_id",
             ));
         }
-        let derived = ag::derived_session_id(req.derived_session.as_deref());
-        let body = ag::gemini_to_antigravity(model, body, project, &derived);
+        let canonical = cpa_common::session::cpa_session_id(req.session.as_deref());
+        let session = ag::session_id_for_credential(
+            &credential.id,
+            canonical.as_deref(),
+            req.execution_session.as_deref(),
+            req.derived_session.as_deref(),
+        );
+        let body = ag::gemini_to_antigravity(model, body, project, &credential.id, &session);
         let body = ag::finish_request(model, body);
         let mut headers = GoHeaders::new();
         headers.set("Content-Type", "application/json");

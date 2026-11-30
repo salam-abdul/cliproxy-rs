@@ -107,6 +107,14 @@ fn normalize(text: &str) -> String {
     let rules = RULES.get_or_init(|| {
         [
             (r#""requestId":"agent-[0-9a-f-]{36}""#, r#""requestId":"agent-<uuid>""#),
+            // The recordings predate Go 3a24d03c and 14e12fb5, which scope every envelope
+            // session ID, a client's own included, to the credential;
+            // `session_ids_follow_go_per_credential` checks the values.
+            (r#""sessionId":"-?[0-9]{1,19}""#, r#""sessionId":"<session>""#),
+            (
+                r#"\{"project":"([^"]*)","request":\{"sessionId":"[^"]*""#,
+                r#"{"project":"$1","request":{"sessionId":"<session>""#,
+            ),
             (
                 r#""requestId":"image_gen/[0-9]{13}/[0-9a-f-]{36}/12""#,
                 r#""requestId":"image_gen/<ms>/<uuid>/12""#,
@@ -142,6 +150,12 @@ fn normalize(text: &str) -> String {
     let mut out = text.to_owned();
     for (pattern, with) in rules {
         out = pattern.replace_all(&out, *with).into_owned();
+    }
+    if out.contains(r#""sessionId":"<session>""#) {
+        // The session ID's length moves the body length; the bodies are compared.
+        static LENGTH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let length = LENGTH.get_or_init(|| regex::Regex::new(r"(?m)^Content-Length: [0-9]+\r$").unwrap());
+        out = length.replace_all(&out, "Content-Length: <length>\r").into_owned();
     }
     out
 }
@@ -970,4 +984,33 @@ async fn sends_mark_the_round_trip_and_the_first_body_byte() {
         })
         .await;
     }
+}
+
+/// The executor scopes the envelope session to the credential that sends it: one
+/// client session reaches two accounts as two Hub sessions.
+#[tokio::test]
+async fn each_credential_sends_its_own_session_id() {
+    let s = scenarios()
+        .iter()
+        .find(|s| s["name"] == "gemini_execute_basic")
+        .unwrap();
+    let mut sent = Vec::new();
+    for id in ["ag-wire-a.json", "ag-wire-b.json"] {
+        let mock = Mock::start(&s["upstream"]).await;
+        let mut cred = credential(s, mock.addr());
+        cred.id = id.to_owned();
+        let mut req = request(s);
+        req.session = Some("claude:sess-1".to_owned());
+        AntigravityExecutor::default()
+            .execute(&cred, req, &Config::default())
+            .await
+            .unwrap();
+        let wire = mock.request().unwrap();
+        let body = wire.split_once("\r\n\r\n").unwrap().1;
+        let canonical = cpa_common::session::cpa_session_id(Some("claude:sess-1"));
+        let want = ag::session_id_for_credential(id, canonical.as_deref(), None, None);
+        assert_eq!(gj::get(body.as_bytes(), "request.sessionId").str(), want, "{id}");
+        sent.push(want);
+    }
+    assert_ne!(sent[0], sent[1]);
 }

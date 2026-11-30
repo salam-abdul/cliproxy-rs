@@ -135,20 +135,115 @@ pub(crate) fn stable_session_id(payload: &[u8]) -> String {
     random_session_id()
 }
 
-/// `helps.DerivedAntigravitySessionID` for Go's `derived_session_id` metadata.
-pub(crate) fn derived_session_id(derived: Option<&str>) -> String {
-    let derived = derived.map(str::trim).unwrap_or_default();
-    if derived.is_empty() {
-        return String::new();
+/// `helps.HashAntigravitySessionID`: 64-bit FNV-1a as a signed decimal, Antigravity
+/// Hub's `request.sessionId` format.
+fn hash_session_id(input: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in input {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    let seed = [b"cli-proxy-api:antigravity:derived-session\x00", derived.as_bytes()].concat();
-    format!("-{}", digest_i64(&seed))
+    (hash as i64).to_string()
 }
 
-/// `geminiToAntigravity`: model, user agent, request type, project and request and
-/// session IDs on the envelope; `request.safetySettings` removed and a top-level
-/// `toolConfig` moved into the request.
-pub(crate) fn gemini_to_antigravity(model: &str, body: Vec<u8>, project: &str, derived_session: &str) -> Vec<u8> {
+/// `formatAntigravitySessionIDForAuth`: a session identity scoped to one credential, so a
+/// failover to another account sends a different session.
+fn session_id_for(kind: &str, credential_id: &str, identity: &str) -> String {
+    let identity = identity.trim();
+    if identity.is_empty() {
+        return String::new();
+    }
+    let input = [identity, credential_id.trim(), kind, "antigravity", "cli-proxy-api"].join("\x00");
+    hash_session_id(input.as_bytes())
+}
+
+/// `helps.AntigravitySessionIDForAuth`: the canonical session (Go's bound session
+/// identity, [`cpa_common::session::cpa_session_id`]), else the execution session, else
+/// Go's `derived_session_id` metadata, scoped to `credential_id`; empty with none.
+pub(crate) fn session_id_for_credential(
+    credential_id: &str,
+    canonical: Option<&str>,
+    execution: Option<&str>,
+    derived: Option<&str>,
+) -> String {
+    let present = |value: Option<&str>| value.is_some_and(|v| !v.trim().is_empty());
+    if present(canonical) {
+        return session_id_for("canonical-session", credential_id, canonical.unwrap_or_default());
+    }
+    if present(execution) {
+        return session_id_for("execution-session", credential_id, execution.unwrap_or_default());
+    }
+    session_id_for("derived-session", credential_id, derived.unwrap_or_default())
+}
+
+/// `scopeIncomingAntigravitySessionID`: the scoped session identity, else the client's
+/// own `request.sessionId` scoped to the credential.
+fn scope_incoming_session(credential_id: &str, incoming: &str, scoped: &str) -> String {
+    if !scoped.is_empty() {
+        return scoped.to_owned();
+    }
+    session_id_for("explicit-session", credential_id, incoming)
+}
+
+/// `generateStableSessionIDFromContentsForAuth`: from the first user turn's first text
+/// part, scoped to the credential when there is one, else random.
+fn stable_session_id_for(payload: &[u8], credential_id: &str) -> String {
+    let mut contents = gj::get(payload, "request.contents");
+    if !contents.is_array() {
+        contents = gj::get(payload, "contents");
+    }
+    if !contents.is_array() {
+        return random_signed_session_id();
+    }
+    let credential_id = credential_id.trim();
+    for content in contents.array() {
+        if *content.get("role").bytes() != *b"user" {
+            continue;
+        }
+        let parts = content.get("parts");
+        if !parts.is_array() {
+            continue;
+        }
+        let text = parts
+            .array()
+            .iter()
+            .map(|part| part.get("text").bytes().into_owned())
+            .find(|text| !text.is_empty());
+        let Some(text) = text else { continue };
+        if credential_id.is_empty() {
+            return hash_session_id(&text);
+        }
+        let input = [
+            text.as_slice(),
+            b"\x00",
+            credential_id.as_bytes(),
+            b"\x00cli-proxy-api:antigravity:content-session",
+        ]
+        .concat();
+        return hash_session_id(&input);
+    }
+    random_signed_session_id()
+}
+
+/// `generateSessionID`: a random signed 64-bit decimal.
+fn random_signed_session_id() -> String {
+    let mut bytes = [0u8; 8];
+    let _ = getrandom::fill(&mut bytes);
+    i64::from_be_bytes(bytes).to_string()
+}
+
+/// `geminiToAntigravityDocForAuth`: model, user agent, request type, project and request
+/// and session IDs on the envelope; `request.safetySettings` removed and a top-level
+/// `toolConfig` moved into the request. `session` is
+/// [`session_id_for_credential`]'s answer for `credential_id`. With a credential, every
+/// session ID the envelope carries is scoped to it; without one, Go's unscoped rules.
+pub(crate) fn gemini_to_antigravity(
+    model: &str,
+    body: Vec<u8>,
+    project: &str,
+    credential_id: &str,
+    session: &str,
+) -> Vec<u8> {
     let original = body.clone();
     let mut out = body;
     gj::set_str_if_different(&mut out, "model", model);
@@ -164,19 +259,34 @@ pub(crate) fn gemini_to_antigravity(model: &str, body: Vec<u8>, project: &str, d
     } else {
         gj::set_str_if_different(&mut out, "project", project);
     }
-    if image {
-        gj::set_str(&mut out, "requestId", image_request_id());
-    } else if kind != "web_search" {
+    let incoming = String::from_utf8_lossy(go_trim_space(&gj::get(&out, "request.sessionId").bytes())).into_owned();
+    let session = session.trim();
+    let has_credential = !credential_id.trim().is_empty();
+    if image || kind == "web_search" {
+        if image {
+            gj::set_str(&mut out, "requestId", image_request_id());
+        }
+        if !incoming.is_empty() && has_credential {
+            let scoped = scope_incoming_session(credential_id, &incoming, session);
+            gj::set_str(&mut out, "request.sessionId", scoped);
+        }
+    } else {
         gj::set_str(&mut out, "requestId", request_id());
-        let mut session =
-            String::from_utf8_lossy(go_trim_space(&gj::get(&out, "request.sessionId").bytes())).into_owned();
-        if session.is_empty() {
-            session = derived_session.trim().to_owned();
+        let mut id = if !has_credential {
+            if incoming.is_empty() {
+                session.to_owned()
+            } else {
+                incoming
+            }
+        } else if !session.is_empty() || !incoming.is_empty() {
+            scope_incoming_session(credential_id, &incoming, session)
+        } else {
+            String::new()
+        };
+        if id.is_empty() {
+            id = stable_session_id_for(&original, credential_id);
         }
-        if session.is_empty() {
-            session = stable_session_id(&original);
-        }
-        gj::set_str(&mut out, "request.sessionId", session);
+        gj::set_str(&mut out, "request.sessionId", id);
     }
     gj::delete(&mut out, "request.safetySettings");
     let tool_config = gj::get(&out, "toolConfig");
@@ -1364,5 +1474,50 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(String::from_utf8(many).unwrap(), body(&cleaned));
+    }
+
+    /// Go `helps.AntigravitySessionIDForAuth`, `ScopeAntigravitySessionIDForAuth` and
+    /// `generateStableSessionIDFromContentsForAuth` at dbe641f: FNV-1a over the identity,
+    /// the credential ID and a fixed suffix. The expected values were computed from that
+    /// formula outside this crate.
+    #[test]
+    fn session_ids_follow_go_per_credential() {
+        let derived = |id: &str| session_id_for_credential(id, None, None, Some("ctx:v1:abc"));
+        assert_eq!(derived("ag-a.json"), "1294092471706356509");
+        assert_eq!(derived("ag-b.json"), "163355060207223490");
+        assert_eq!(
+            session_id_for_credential("ag-a.json", None, Some("ws-1"), Some("ctx:v1:abc")),
+            "-1258927130348996236"
+        );
+        assert_eq!(
+            session_id_for_credential("ag-a.json", Some("claude:sess-7706"), Some("ws-1"), Some("ctx:v1:abc")),
+            "8842787599669145369"
+        );
+        assert_eq!(session_id_for_credential("ag-a.json", Some(" "), Some(" "), None), "");
+
+        let session = |body: &str, id: &str, scoped: &str| {
+            let out = gemini_to_antigravity("gemini-3-flash", body.as_bytes().to_vec(), "p", id, scoped);
+            gj::get(&out, "request.sessionId").str().into_owned()
+        };
+        let text = r#"{"request":{"contents":[{"role":"model","parts":[{"text":"no"}]},{"role":"user","parts":[{"inlineData":{}},{"text":"hello"}]}]}}"#;
+        assert_eq!(session(text, "ag-a.json", ""), "-2222402485980001855");
+        assert_eq!(session(text, "ag-b.json", ""), "-8755426037562919010");
+        let explicit = r#"{"request":{"sessionId":"sess-1","contents":[{"role":"user","parts":[{"text":"hello"}]}]}}"#;
+        assert_eq!(session(explicit, "ag-a.json", ""), "-6428972254667209652");
+        assert_eq!(
+            session(explicit, "ag-a.json", "1294092471706356509"),
+            "1294092471706356509"
+        );
+        assert_eq!(session(text, "ag-a.json", "1294092471706356509"), "1294092471706356509");
+        // A turn whose `parts` is not an array is skipped, as Go's `IsArray` check does.
+        let odd = r#"{"request":{"contents":[{"role":"user","parts":{"text":"x"}},{"role":"user","parts":[{"text":"hello"}]}]}}"#;
+        assert_eq!(session(odd, "ag-a.json", ""), "-2222402485980001855");
+        // Image requests scope only a client's own session ID.
+        let image = |body: &str| {
+            let out = gemini_to_antigravity("gemini-3-pro-image", body.as_bytes().to_vec(), "p", "ag-a.json", "");
+            gj::get(&out, "request.sessionId").str().into_owned()
+        };
+        assert_eq!(image(text), "");
+        assert_eq!(image(explicit), "-6428972254667209652");
     }
 }
