@@ -687,6 +687,17 @@ fn compat_done_frame_translate_error_ends_the_stream() {
 }
 
 #[test]
+fn compat_done_frame_pending_at_eof_ends_the_stream() {
+    let (mut delivery, seen) = scripted(Shape::OpenAIFrames, Format::OpenAI);
+    feed(&mut delivery, &[br#"data: {"a":1}"#, b"", b"data: [DONE]"]);
+    let end = delivery.end(End::Clean);
+    assert_eq!(sources(&end), [Source::Done, Source::Finalize, Source::Finish]);
+    assert!(faults(&end).is_empty(), "{end:?}");
+    assert!(delivery.ended());
+    assert_eq!(seen.lock().unwrap().last().unwrap(), b"data: [DONE]\n\n");
+}
+
+#[test]
 fn compat_eof_runs_a_pending_frame_only_with_data() {
     let (mut delivery, _) = scripted(Shape::OpenAIFrames, Format::OpenAI);
     delivery.line(b"event: error");

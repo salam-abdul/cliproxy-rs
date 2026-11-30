@@ -197,10 +197,11 @@ impl Shape {
 
     /// A delivery for `client` with the registered translator, built with this shape's
     /// options, or without a registered pair one that passes each event through (Go's
-    /// `TranslateStream` fallback; [`Identity`] for OpenAI-compatible frames). Devin, Kimi, Codex, Meta and Claude need a pair: their
-    /// executors check for one first, and without it the stream ends with
-    /// [`Fault::Translate`] instead of passing nothing. Devin frames events itself for an
-    /// Interactions client.
+    /// `TranslateStream` fallback; [`Identity`] for OpenAI-compatible frames). The Devin,
+    /// Kimi and Codex shapes need a pair, which their executors check for first (Meta and
+    /// Claude build with [`Shape::stream_with_translator`]); without one the stream ends
+    /// with [`Fault::Translate`] instead of passing nothing. Devin frames events itself
+    /// for an Interactions client.
     pub fn stream(self, client: Format, ctx: &ResponseCtx<'_>) -> Delivery {
         if self == Shape::InteractionsEvents && client == Format::Interactions {
             return self.stream_with_translator(client, None);
