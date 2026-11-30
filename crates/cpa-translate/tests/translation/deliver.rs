@@ -1,8 +1,7 @@
-//! What each executor hands a translator, for upstream formats whose executors do not
-//! yet feed it through `cpa_exec::delivery`. Fixtures hold the upstream's wire form (an
-//! SSE stream, a JSON body); these functions reshape them the way the executor driving
-//! that upstream does before translating, so a golden records translator output for
-//! input the translator really sees.
+//! What each executor hands its `cpa_exec::delivery` shape or non-stream translator.
+//! Fixtures hold the upstream's wire form (an SSE stream, a JSON body); these functions
+//! reshape them the way the executor driving that upstream does before translating, so a
+//! golden records translator output for input the translator really sees.
 
 use cpa_core::format::Format;
 
@@ -64,45 +63,70 @@ fn data(event: &[u8]) -> Option<Vec<u8>> {
     (!lines.is_empty()).then(|| lines.join("\n").into_bytes())
 }
 
-/// How the stream is driven: the events, and whether the executor feeds a synthetic
-/// `[DONE]` after finalizing tool input.
-pub struct StreamDelivery {
-    pub events: Vec<Vec<u8>>,
-    pub done: bool,
-    /// Whether the executor finalizes tool input when the upstream ends; the Codex
-    /// executor's `translate_stream` does not.
-    pub finalize: bool,
+/// The terminal Codex event: the stream's last, as `codex_response::processed` stops
+/// after it.
+fn codex_terminal(payload: &[u8]) -> bool {
+    let v: serde_json::Value = serde_json::from_slice(payload).unwrap_or_default();
+    matches!(v["type"].as_str(), Some("response.completed" | "response.incomplete"))
 }
 
-/// The events an executor passes to the stream translator for `sse`.
-///
-/// Claude (`cpa-exec/src/translate.rs`) and Codex (`codex.rs` `translate_stream`): each
-/// SSE event as it arrives.
-///
-/// Gemini, Interactions, Antigravity, OpenAI and OpenAI Responses upstreams run through
-/// `cpa_exec::delivery`.
-pub fn stream(upstream: Format, sse: &[u8]) -> StreamDelivery {
-    let events = sse_events(sse);
-    let (events, done) = match upstream {
-        Format::Claude | Format::Codex => (
-            events
-                .into_iter()
-                .map(|mut e| {
-                    e.extend_from_slice(b"\n\n");
-                    e
-                })
-                .collect(),
-            false,
-        ),
-        Format::Gemini | Format::Interactions | Format::Antigravity | Format::OpenAI | Format::OpenAIResponse => {
-            unreachable!("{upstream:?} streams run through cpa_exec::delivery")
+/// Claude's input for `sse`: the native SSE events `claude::stream::relay` yields, each
+/// line followed by `\n` and the event ended by its blank line, through `message_stop`.
+/// Upstream error events and tool-name restoration are not modeled.
+pub fn claude_events(sse: &[u8]) -> Vec<Vec<u8>> {
+    let mut events = Vec::new();
+    let mut event = Vec::new();
+    for line in sse.split(|b| *b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() && event.is_empty() {
+            continue;
         }
-    };
-    StreamDelivery {
-        events,
-        done,
-        finalize: upstream != Format::Codex,
+        event.extend_from_slice(line);
+        event.push(b'\n');
+        if line.trim_ascii().is_empty() {
+            let done = data(&event).is_some_and(|d| {
+                let v: serde_json::Value = serde_json::from_slice(&d).unwrap_or_default();
+                v["type"] == "message_stop"
+            });
+            events.push(std::mem::take(&mut event));
+            if done {
+                return events;
+            }
+        }
     }
+    if !event.is_empty() {
+        events.push(event);
+    }
+    events
+}
+
+/// Codex's input for `sse`: each SSE event as `Processor::event` renders it (CR dropped,
+/// empty lines skipped, `data:` payloads trimmed behind `data: `, other lines kept, joined
+/// with `\n` and ended by a blank line), through the terminal event. Error events,
+/// keepalives and name restoration are not modeled.
+pub fn codex_events(sse: &[u8]) -> Vec<Vec<u8>> {
+    let mut events = Vec::new();
+    for event in sse_events(sse) {
+        let text = String::from_utf8_lossy(&event);
+        let lines: Vec<String> = text
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+            .filter(|l| !l.is_empty())
+            .map(|l| match l.strip_prefix("data:") {
+                Some(payload) => format!("data: {}", payload.trim()),
+                None => l.to_owned(),
+            })
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let terminal = data(&event).is_some_and(|d| codex_terminal(&d));
+        events.push(format!("{}\n\n", lines.join("\n")).into_bytes());
+        if terminal {
+            break;
+        }
+    }
+    events
 }
 
 /// Devin's input for `sse`: the data payload of each SSE event, without `[DONE]`.
@@ -123,10 +147,10 @@ pub fn event_payloads(sse: &[u8]) -> Vec<Vec<u8>> {
 pub fn non_stream(upstream: Format, sse: &[u8], json: Option<&[u8]>) -> Option<Vec<u8>> {
     match upstream {
         Format::Claude => Some(sse.to_vec()),
-        Format::Codex => sse_events(sse).iter().filter_map(|e| data(e)).find(|d| {
-            let v: serde_json::Value = serde_json::from_slice(d).unwrap_or_default();
-            matches!(v["type"].as_str(), Some("response.completed" | "response.incomplete"))
-        }),
+        Format::Codex => sse_events(sse)
+            .iter()
+            .filter_map(|e| data(e))
+            .find(|d| codex_terminal(d)),
         _ => json.map(<[u8]>::to_vec),
     }
 }

@@ -175,7 +175,8 @@ impl Shape {
             Format::Interactions => &[Shape::InteractionsLines, Shape::InteractionsEvents],
             Format::OpenAI => &[Shape::OpenAIFrames, Shape::OpenAILines],
             Format::OpenAIResponse => &[Shape::ResponsesLines],
-            _ => &[],
+            Format::Codex => &[Shape::CodexEvents, Shape::XaiLines, Shape::MetaLines],
+            Format::Claude => &[Shape::ClaudeEvents],
         }
     }
 

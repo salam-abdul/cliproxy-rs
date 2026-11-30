@@ -55,13 +55,19 @@ fn for_upstream_lists_the_shared_shape_first() {
         [Shape::OpenAIFrames, Shape::OpenAILines]
     );
     assert_eq!(Shape::for_upstream(Format::OpenAIResponse), [Shape::ResponsesLines]);
-    assert!(Shape::for_upstream(Format::Codex).is_empty());
+    assert_eq!(
+        Shape::for_upstream(Format::Codex),
+        [Shape::CodexEvents, Shape::XaiLines, Shape::MetaLines]
+    );
+    assert_eq!(Shape::for_upstream(Format::Claude), [Shape::ClaudeEvents]);
     for upstream in [
         Format::Gemini,
         Format::Antigravity,
         Format::Interactions,
         Format::OpenAI,
         Format::OpenAIResponse,
+        Format::Codex,
+        Format::Claude,
     ] {
         for shape in Shape::for_upstream(upstream) {
             assert_eq!(shape.upstream(), upstream, "{}", shape.name());

@@ -5,9 +5,9 @@
 //! pair translates its client format's request and its upstream format's replies, and the
 //! normalized outputs are compared with `fixtures/translation/golden/<client>__<upstream>/`.
 //!
-//! Upstream formats whose executors feed the translator through `cpa_exec::delivery`
-//! run every delivery shape of that format: the first shape's output is the shared
-//! golden, and another shape whose output differs has its own `<name>@<shape>` golden.
+//! Streams run every `cpa_exec::delivery` shape of their upstream format: the first
+//! shape's output is the shared golden, and another shape whose output differs has its
+//! own `<name>@<shape>` golden.
 //!
 //! `UPDATE_GOLDEN=1` rewrites the goldens. A golden changes only in the commit that
 //! changes that behavior, with the reason in the commit message.
@@ -25,9 +25,7 @@ mod normalize;
 
 use cpa_core::format::Format;
 use cpa_exec::delivery::{End, Fault, PayloadJoiner, Shape, Step};
-use cpa_translate::{
-    RequestCtx, ResponseCtx, pair, stream_with, token_count, translate_request, translate_token_count,
-};
+use cpa_translate::{RequestCtx, ResponseCtx, pair, token_count, translate_request, translate_token_count};
 use deliver::Family;
 use facts::{Kind, facts};
 use golden::Goldens;
@@ -156,28 +154,6 @@ fn shown(result: Result<Vec<u8>, cpa_translate::Error>) -> Vec<u8> {
     result.unwrap_or_else(|e| format!("<error: {e}>").into_bytes())
 }
 
-/// The stream translator driven the way the upstream's executor drives it.
-fn run_stream(client: Format, upstream: Format, ctx: &ResponseCtx<'_>, sse: &[u8]) -> Vec<u8> {
-    let delivery = deliver::stream(upstream, sse);
-    let mut t = stream_with(client, upstream, ctx, Default::default()).expect("registered pair");
-    let mut out = Vec::new();
-    let push = |frames: Result<Vec<bytes::Bytes>, cpa_translate::Error>, out: &mut Vec<u8>| match frames {
-        Ok(frames) => frames.iter().for_each(|f| out.extend_from_slice(f)),
-        Err(e) => out.extend_from_slice(format!("<error: {e}>\n").as_bytes()),
-    };
-    for event in &delivery.events {
-        push(t.event(event), &mut out);
-    }
-    if delivery.finalize {
-        push(Ok(t.finalize_tool_input()), &mut out);
-    }
-    if delivery.done {
-        push(t.event(b"[DONE]"), &mut out);
-    }
-    push(t.finish(), &mut out);
-    out
-}
-
 /// `bufio.ScanLines` over a whole body: lines without `\n`, one trailing `\r` dropped,
 /// a final unterminated line kept.
 fn scan_lines(body: &[u8]) -> Vec<&[u8]> {
@@ -215,9 +191,11 @@ fn shown_fault(fault: &Fault) -> Vec<u8> {
 /// The stream translator driven through `shape`, with the input its executor reads:
 /// scanned lines, Antigravity's joined payloads (grounding resolution is not exercised),
 /// AI Studio's relay chunk (the whole fixture), or Devin's events (each SSE event's data
-/// payload). Input stops at the first fault, and once the shape ended the stream itself
-/// (an OpenAI-compatible `[DONE]` frame), as the executor's stream does. Kimi's
-/// apply_patch Responses bridge is not modeled: no fixture asks for apply_patch.
+/// payload, or Claude's and Codex's processed events). xAI and Meta get each scanned
+/// line as a one-line group. Input stops at the first fault, and once the shape ended the
+/// stream itself (an OpenAI-compatible `[DONE]` frame), as the executor's stream does.
+/// The apply_patch Responses bridge and xAI's and Meta's line rewrites are not modeled:
+/// no fixture asks for apply_patch.
 fn run_shape(shape: Shape, client: Format, ctx: &ResponseCtx<'_>, sse: &[u8]) -> Vec<u8> {
     let mut delivery = shape.stream(client, ctx);
     let inputs: Vec<Vec<u8>> = match shape {
@@ -231,6 +209,8 @@ fn run_shape(shape: Shape, client: Format, ctx: &ResponseCtx<'_>, sse: &[u8]) ->
         }
         Shape::GeminiWholeFrames => vec![sse.to_vec()],
         Shape::InteractionsEvents => deliver::event_payloads(sse),
+        Shape::ClaudeEvents => deliver::claude_events(sse),
+        Shape::CodexEvents => deliver::codex_events(sse),
         _ => scan_lines(sse).into_iter().map(<[u8]>::to_vec).collect(),
     };
     let mut out = Vec::new();
@@ -351,36 +331,23 @@ fn translations_match_their_goldens() {
                             translated_request: &raw_streamed,
                             portable: false,
                         };
-                        if shapes.is_empty() {
-                            let out = twice(&format!("{label}.stream"), &mut failures, || {
-                                run_stream(client, upstream, &ctx, sse)
-                            });
-                            goldens.check(&format!("{label}.stream.sse"), &out);
-                            failures.extend(expect::check(
-                                &dir,
-                                scenario,
-                                Kind::Stream,
-                                &facts(client, Kind::Stream, &out),
-                            ));
-                        } else {
-                            let outs: Vec<(Shape, Vec<u8>)> = shapes
-                                .iter()
-                                .map(|&shape| {
-                                    let out = twice(&format!("{label}.stream@{}", shape.name()), &mut failures, || {
-                                        run_shape(shape, client, &ctx, sse)
-                                    });
-                                    (shape, out)
-                                })
-                                .collect();
-                            for (shape, out) in &outs {
-                                failures.extend(
-                                    expect::check(&dir, scenario, Kind::Stream, &facts(client, Kind::Stream, out))
-                                        .into_iter()
-                                        .map(|f| format!("{} shape: {f}", shape.name())),
-                                );
-                            }
-                            check_shapes(&mut goldens, &format!("{label}.stream"), "sse", &outs);
+                        let outs: Vec<(Shape, Vec<u8>)> = shapes
+                            .iter()
+                            .map(|&shape| {
+                                let out = twice(&format!("{label}.stream@{}", shape.name()), &mut failures, || {
+                                    run_shape(shape, client, &ctx, sse)
+                                });
+                                (shape, out)
+                            })
+                            .collect();
+                        for (shape, out) in &outs {
+                            failures.extend(
+                                expect::check(&dir, scenario, Kind::Stream, &facts(client, Kind::Stream, out))
+                                    .into_iter()
+                                    .map(|f| format!("{} shape: {f}", shape.name())),
+                            );
                         }
+                        check_shapes(&mut goldens, &format!("{label}.stream"), "sse", &outs);
                     }
                 }
             }
