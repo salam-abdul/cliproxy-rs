@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use bytes::{Bytes, BytesMut};
 use cpa_core::exec::{ExecError, ExecRequest, ExecResponse, ExecStream, FailureScope, Operation, ResponseBody};
 use cpa_core::format::Format;
-use cpa_translate::{Pair, RequestCtx, ResponseCtx, StreamTranslator};
+use cpa_translate::{Pair, RequestCtx, ResponseCtx};
 use futures_util::StreamExt;
 
 use crate::delivery::{Delivery, End, Fault, Shape, Step};
@@ -286,6 +286,7 @@ fn error(error: cpa_translate::Error) -> ExecError {
 mod tests {
     use super::*;
     use cpa_core::exec::Caller;
+    use cpa_translate::StreamTranslator;
 
     fn req(stream: bool, operation: Operation) -> ExecRequest {
         ExecRequest {
