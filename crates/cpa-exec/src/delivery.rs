@@ -184,14 +184,17 @@ impl Shape {
         }
         let options = self.options();
         let translator =
-            cpa_translate::stream_with(client, self.upstream(), ctx, options).or_else(|| -> Option<Box<dyn StreamTranslator>> {
-                match self {
-                    Shape::InteractionsEvents | Shape::OpenAILines | Shape::ResponsesLines => None,
-                    Shape::OpenAIFrames => Some(Box::new(Identity)),
-                    _ => Some(Box::new(Unregistered(options))),
-                }
-            });
+            cpa_translate::stream_with(client, self.upstream(), ctx, options).or_else(|| self.fallback(options));
         self.stream_with_translator(client, translator)
+    }
+
+    /// The translator without a registered pair (see [`Shape::stream`]).
+    fn fallback(self, options: StreamOptions) -> Option<Box<dyn StreamTranslator>> {
+        match self {
+            Shape::InteractionsEvents | Shape::OpenAILines | Shape::ResponsesLines => None,
+            Shape::OpenAIFrames => Some(Box::new(Identity)),
+            _ => Some(Box::new(Unregistered(options))),
+        }
     }
 
     /// [`Shape::stream`] with a given translator.
@@ -397,7 +400,9 @@ impl Delivery {
                 self.finalize(&mut steps);
             }
             (Shape::OpenAILines, End::Clean) => {
-                let _ = self.finalize(&mut steps) || self.send(b"[DONE]", Source::Done, &mut steps) || self.close(&mut steps);
+                let _ = self.finalize(&mut steps)
+                    || self.send(b"[DONE]", Source::Done, &mut steps)
+                    || self.close(&mut steps);
             }
             (Shape::ResponsesLines, End::Clean) => {
                 self.close(&mut steps);

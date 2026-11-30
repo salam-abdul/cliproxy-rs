@@ -514,7 +514,10 @@ fn compat_malformed_frames_name_their_text() {
             &[b"event: error", b"data: [DONE]", b""],
             "upstream error event ended before [DONE]",
         ),
-        (&[b"data: {", b""], "upstream stream ended with incomplete SSE data frame"),
+        (
+            &[b"data: {", b""],
+            "upstream stream ended with incomplete SSE data frame",
+        ),
     ];
     for (lines, text) in cases {
         let (mut delivery, _) = scripted(Shape::OpenAIFrames, Format::OpenAI);
@@ -554,7 +557,11 @@ fn compat_eof_without_done_follows_the_client() {
         let (mut delivery, seen) = scripted(Shape::OpenAIFrames, client);
         feed(&mut delivery, stop);
         let end = delivery.end(End::Clean);
-        assert_eq!(sources(&end), [Source::Finalize, Source::Done, Source::Finish], "{client:?}");
+        assert_eq!(
+            sources(&end),
+            [Source::Finalize, Source::Done, Source::Finish],
+            "{client:?}"
+        );
         assert!(faults(&end).is_empty(), "{end:?}");
         assert_eq!(seen.lock().unwrap().last().unwrap(), b"data: [DONE]\n\n");
     }
@@ -583,7 +590,10 @@ fn compat_eof_runs_a_pending_frame_only_with_data() {
     let (mut delivery, seen) = scripted(Shape::OpenAIFrames, Format::OpenAI);
     delivery.line(br#"data: {"a":1}"#);
     let end = delivery.end(End::Clean);
-    assert_eq!(sources(&end), [Source::Event, Source::Finalize, Source::Done, Source::Finish]);
+    assert_eq!(
+        sources(&end),
+        [Source::Event, Source::Finalize, Source::Done, Source::Finish]
+    );
     assert_eq!(seen.lock().unwrap()[0], b"data: {\"a\":1}\n\n");
 }
 
@@ -608,7 +618,12 @@ fn finalize_failures_are_their_own_fault() {
         let mut delivery = shape.stream_with_translator(Format::OpenAI, Some(Box::new(check)));
         let end = delivery.end(End::Clean);
         assert_eq!(sources(&end), [Source::Finalize], "{}", shape.name());
-        assert_eq!(end.last(), Some(&Step::Fault(Fault::FinalizeApplyPatch)), "{}", shape.name());
+        assert_eq!(
+            end.last(),
+            Some(&Step::Fault(Fault::FinalizeApplyPatch)),
+            "{}",
+            shape.name()
+        );
     }
 
     let check = ToolCheck {
@@ -687,5 +702,8 @@ fn kimi_responses_end() {
 fn identity_drops_done_and_passes_events() {
     let mut identity = super::Identity;
     assert!(identity.event(b"data: [DONE]\n\n").unwrap().is_empty());
-    assert_eq!(identity.event(b"data: {}\n\n").unwrap(), [Bytes::from_static(b"data: {}\n\n")]);
+    assert_eq!(
+        identity.event(b"data: {}\n\n").unwrap(),
+        [Bytes::from_static(b"data: {}\n\n")]
+    );
 }
