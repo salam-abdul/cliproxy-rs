@@ -65,6 +65,43 @@ fn claude_type(status: u16) -> &'static str {
     }
 }
 
+/// Go `normalizeClaudePromptTooLongMessage`: prefixes Google/Gemini
+/// `invalid_request_error` input-token-limit messages with `"prompt is too long: "` so
+/// Claude clients recognize context overflow and trigger automatic compaction.
+fn normalize_claude_prompt_too_long(err_type: &str, message: String) -> String {
+    if err_type != "invalid_request_error" {
+        return message;
+    }
+    let lower = message.to_lowercase();
+    if lower.starts_with("prompt is too long") {
+        return message;
+    }
+    if is_google_input_token_exceeded(&lower) {
+        format!("prompt is too long: {message}")
+    } else {
+        message
+    }
+}
+
+fn is_google_input_token_exceeded(lower: &str) -> bool {
+    const PHRASE: &str = "input token count";
+    let mut remaining = lower;
+    while let Some(idx) = remaining.find(PHRASE) {
+        let after = &remaining[idx + PHRASE.len()..];
+        let mut rest = after.trim_start();
+        if let Some(after_open) = rest.strip_prefix('(')
+            && let Some(end) = after_open.find(')')
+        {
+            rest = after_open[end + 1..].trim_start();
+        }
+        if rest.starts_with("exceeds the maximum") {
+            return true;
+        }
+        remaining = after;
+    }
+    false
+}
+
 /// Go `toClaudeError` + `claudeErrorDetailFromText`. A missing thread state also gets
 /// `details.error_code: thread_not_found`, Anthropic's signal to replay the whole
 /// conversation (v8.0.27, 5c959cb).
@@ -92,6 +129,7 @@ pub fn claude_body(status: u16, text: &str) -> String {
             }
         }
     }
+    let message = normalize_claude_prompt_too_long(&kind, message);
     let mut detail = Object::new().str("type", &kind).str("message", &message);
     if thread_not_found {
         detail = detail.raw("details", r#"{"error_code":"thread_not_found"}"#);
@@ -242,5 +280,96 @@ mod tests {
         assert_eq!(read(claude(&direct(&upstream))), marked.as_bytes());
         assert_eq!(read(openai(&direct(&upstream))), upstream.as_bytes());
         assert_eq!(read(claude(&direct("not found"))), "not found".as_bytes());
+    }
+
+    #[test]
+    fn google_input_token_exceeded_is_prefixed_with_prompt_is_too_long() {
+        const GOOGLE_MSG: &str =
+            "The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1050377.";
+        const VARIANT_MSG: &str =
+            "The input token count (1050377) exceeds the maximum number of tokens allowed (1048576).";
+
+        let parse = |body: &str| serde_json::from_str::<Value>(body).unwrap();
+
+        let resp = parse(&claude_body(
+            400,
+            &format!(r#"{{"error":{{"code":400,"message":"{GOOGLE_MSG}","status":"INVALID_ARGUMENT"}}}}"#),
+        ));
+        assert_eq!(resp["type"], "error");
+        assert_eq!(resp["error"]["type"], "invalid_request_error");
+        assert_eq!(resp["error"]["message"], format!("prompt is too long: {GOOGLE_MSG}"));
+
+        let variant = parse(&claude_body(
+            400,
+            &format!(r#"{{"error":{{"code":400,"message":"{VARIANT_MSG}","status":"INVALID_ARGUMENT"}}}}"#),
+        ));
+        assert_eq!(variant["error"]["type"], "invalid_request_error");
+        assert_eq!(
+            variant["error"]["message"],
+            format!("prompt is too long: {VARIANT_MSG}")
+        );
+
+        let already = format!("prompt is too long: {GOOGLE_MSG}");
+        let idempotent = parse(&claude_body(
+            400,
+            &format!(r#"{{"type":"error","error":{{"type":"invalid_request_error","message":"{already}"}}}}"#),
+        ));
+        assert_eq!(idempotent["error"]["message"], already);
+
+        let mixed_case = format!("Prompt Is Too Long: {GOOGLE_MSG}");
+        let idempotent_case = parse(&claude_body(
+            400,
+            &format!(r#"{{"type":"error","error":{{"type":"invalid_request_error","message":"{mixed_case}"}}}}"#),
+        ));
+        assert_eq!(idempotent_case["error"]["message"], mixed_case);
+
+        let non_400 = parse(&claude_body(
+            500,
+            &format!(r#"{{"error":{{"code":500,"message":"{GOOGLE_MSG}","status":"INTERNAL"}}}}"#),
+        ));
+        assert_eq!(non_400["error"]["type"], "api_error");
+        assert_eq!(non_400["error"]["message"], GOOGLE_MSG);
+
+        let output_limit = "Requested output token count exceeds the maximum; input token count: 100.";
+        let untouched = parse(&claude_body(
+            400,
+            &format!(r#"{{"error":{{"code":400,"message":"{output_limit}","status":"INVALID_ARGUMENT"}}}}"#),
+        ));
+        assert_eq!(untouched["error"]["message"], output_limit);
+
+        let second_mention = "input token count: 100; input token count (1050377) exceeds the maximum";
+        let matched_second = parse(&claude_body(
+            400,
+            &format!(r#"{{"error":{{"code":400,"message":"{second_mention}","status":"INVALID_ARGUMENT"}}}}"#),
+        ));
+        assert_eq!(
+            matched_second["error"]["message"],
+            format!("prompt is too long: {second_mention}")
+        );
+
+        let unclosed_paren = "The input token count (1050377 exceeds the maximum";
+        let unclosed = parse(&claude_body(
+            400,
+            &format!(r#"{{"error":{{"code":400,"message":"{unclosed_paren}","status":"INVALID_ARGUMENT"}}}}"#),
+        ));
+        assert_eq!(unclosed["error"]["message"], unclosed_paren);
+
+        let err = cpa_core::exec::ExecError::local(
+            400,
+            cpa_core::exec::FailureScope::Request,
+            format!(r#"{{"error":{{"code":400,"message":"{GOOGLE_MSG}","status":"INVALID_ARGUMENT"}}}}"#),
+        );
+        let sse = crate::respond::Writer::error(&mut crate::claude::ClaudeSse, &err);
+        let sse_text = String::from_utf8(sse.concat()).unwrap();
+        let payload = sse_text
+            .strip_prefix("event: error\ndata: ")
+            .and_then(|s| s.strip_suffix("\n\n"))
+            .unwrap();
+        let sse_json = parse(payload);
+        assert_eq!(sse_json["error"]["type"], "invalid_request_error");
+        assert_eq!(
+            sse_json["error"]["message"],
+            format!("prompt is too long: {GOOGLE_MSG}")
+        );
     }
 }
