@@ -85,19 +85,36 @@ fn normalize_claude_prompt_too_long(err_type: &str, message: String) -> String {
 
 fn is_google_input_token_exceeded(lower: &str) -> bool {
     const PHRASE: &str = "input token count";
-    let mut remaining = lower;
-    while let Some(idx) = remaining.find(PHRASE) {
-        let after = &remaining[idx + PHRASE.len()..];
-        let mut rest = after.trim_start();
-        if let Some(after_open) = rest.strip_prefix('(')
-            && let Some(end) = after_open.find(')')
-        {
-            rest = after_open[end + 1..].trim_start();
-        }
-        if rest.starts_with("exceeds the maximum") {
+    // Cache the next `)` at or after the current scan position so repeated unclosed
+    // or shared parentheses cannot trigger quadratic rescanning over MAX_ERROR_BODY.
+    let mut next_close: Option<Option<(usize, bool)>> = None;
+    let mut offset = 0;
+    while let Some(rel) = lower[offset..].find(PHRASE) {
+        let after_offset = offset + rel + PHRASE.len();
+        let after = &lower[after_offset..];
+        let trimmed = after.trim_start();
+        let trimmed_offset = after_offset + (after.len() - trimmed.len());
+        if let Some(after_open_offset) = trimmed.starts_with('(').then_some(trimmed_offset + 1) {
+            let close = match next_close {
+                Some(Some((pos, matched))) if pos >= after_open_offset => Some((pos, matched)),
+                Some(None) => None,
+                _ => {
+                    let found = lower[after_open_offset..].find(')').map(|end| {
+                        let pos = after_open_offset + end;
+                        let matched = lower[pos + 1..].trim_start().starts_with("exceeds the maximum");
+                        (pos, matched)
+                    });
+                    next_close = Some(found);
+                    found
+                }
+            };
+            if close.is_some_and(|(_, matched)| matched) {
+                return true;
+            }
+        } else if trimmed.starts_with("exceeds the maximum") {
             return true;
         }
-        remaining = after;
+        offset = after_offset;
     }
     false
 }
@@ -353,6 +370,26 @@ mod tests {
             &format!(r#"{{"error":{{"code":400,"message":"{unclosed_paren}","status":"INVALID_ARGUMENT"}}}}"#),
         ));
         assert_eq!(unclosed["error"]["message"], unclosed_paren);
+
+        let unclosed_then_match = "input token count (foo; input token count exceeds the maximum";
+        let matched_after_unclosed = parse(&claude_body(
+            400,
+            &format!(r#"{{"error":{{"code":400,"message":"{unclosed_then_match}","status":"INVALID_ARGUMENT"}}}}"#),
+        ));
+        assert_eq!(
+            matched_after_unclosed["error"]["message"],
+            format!("prompt is too long: {unclosed_then_match}")
+        );
+
+        let two_parens = "input token count (100) foo input token count (200) exceeds the maximum";
+        let matched_two_parens = parse(&claude_body(
+            400,
+            &format!(r#"{{"error":{{"code":400,"message":"{two_parens}","status":"INVALID_ARGUMENT"}}}}"#),
+        ));
+        assert_eq!(
+            matched_two_parens["error"]["message"],
+            format!("prompt is too long: {two_parens}")
+        );
 
         let err = cpa_core::exec::ExecError::local(
             400,

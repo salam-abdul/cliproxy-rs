@@ -661,7 +661,6 @@ async fn misc_routes_match_go() {
             r#"{"error":{"message":"/v1beta/models/x not found.","type":"invalid_request_error"}}"#
         )
     );
-    // Unsupported Gemini action method returns 404 invalid_request_error instead of empty 200.
     let (status, _, text) = post(&p.url, &format!("/v1beta/models/{MODEL}:embed"), "{}").await;
     assert_eq!(
         (status, text.as_str()),
