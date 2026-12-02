@@ -662,7 +662,13 @@ async fn misc_routes_match_go() {
         )
     );
     let (status, _, text) = post(&p.url, &format!("/v1beta/models/{MODEL}:embed"), "{}").await;
-    assert_eq!((status, text.as_str()), (200, ""));
+    assert_eq!(
+        (status, text.as_str()),
+        (
+            404,
+            r#"{"error":{"message":"Unsupported method: embed","type":"invalid_request_error"}}"#
+        )
+    );
     // Compact through Claude: the executor's 501 is a request fault, no failover.
     let (status, _, text) = post(
         &p.url,
