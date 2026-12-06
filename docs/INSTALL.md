@@ -64,6 +64,8 @@ docker run --rm -p 127.0.0.1:8317:8317 -p 127.0.0.1:51121:51121 -v /path/to/priv
 
 The image runs as UID and GID 10001 and reads `/data/config.yaml`. Give that identity access to the mounted directory, and set a listener address the port mapping can reach.
 
+The image's healthcheck sends `GET /healthz` to `127.0.0.1:8317` every 30 seconds. A config that changes `port`, enables TLS or sets a `host` other than loopback or all addresses fails it; override the check with `--health-cmd` or a compose `healthcheck`.
+
 Port 51121 receives Google's redirect while an Antigravity sign-in started from the dashboard is pending. Google sends the browser to `localhost:51121`, so publish it on loopback only, on the machine that runs the browser. Without the mapping, the redirect page fails to load; paste its address into the dashboard's Callback address field to finish the sign-in.
 
 To run [native routing](../native/README.md) in the container, set `native-claude.config-file` to a native JSON under `/data` whose paths are container paths and whose `authDir` no other install refreshes. Set its `httpProxyPort` to `20152` and its `httpProxyHost` to `0.0.0.0`, and publish the port on loopback:

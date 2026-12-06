@@ -3,7 +3,7 @@
 # Build stage. BoringSSL (through btls-sys) needs cmake and clang; bindgen needs libclang.
 # Matches the channel in rust-toolchain.toml, which cargo follows once it is copied in, so a
 # mismatch installs the pinned toolchain rather than building with this image's compiler.
-FROM rust:1.99.0-bookworm AS build
+FROM rust:1.99.0-trixie AS build
 RUN apt-get update \
  && apt-get install -y --no-install-recommends cmake clang libclang-dev perl \
  && rm -rf /var/lib/apt/lists/*
@@ -21,7 +21,7 @@ RUN cargo build --release --locked -p cliproxy ${BUILD_JOBS:+--jobs "$BUILD_JOBS
 
 # Runtime stage. The binary links glibc and libstdc++, so a slim Debian base is the
 # smallest image that runs it unchanged.
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
@@ -35,5 +35,8 @@ USER cliproxy
 # some hosts, Railway among them, refuse to build a Dockerfile that has one.
 WORKDIR /data
 EXPOSE 8317
+# bash's /dev/tcp instead of curl, which the image does not have.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8317 && printf 'GET /healthz HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n' >&3 && IFS= read -r -t 4 line <&3 && [[ $line == *' 200 '* ]]"]
 ENTRYPOINT ["cliproxy"]
 CMD ["--config", "/data/config.yaml"]
