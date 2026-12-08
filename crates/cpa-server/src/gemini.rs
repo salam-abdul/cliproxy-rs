@@ -30,25 +30,28 @@ pub async fn action(
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let action = action.trim_start_matches('/');
-    let parts: Vec<&str> = action.split(':').collect();
-    if parts.len() != 2 {
+    let Some((model, method)) = action
+        .rsplit_once(':')
+        .filter(|(m, method)| !m.is_empty() && !method.is_empty())
+    else {
         return respond::error_detail(404, &format!("{} not found.", uri.path()), "invalid_request_error");
-    }
+    };
     let body = body.unwrap_or_default();
     let alt = alt(uri.query().unwrap_or_default());
-    let (operation, stream) = match parts[1] {
+    let (operation, stream) = match method {
         "generateContent" => (Operation::Generate, false),
         "streamGenerateContent" => (Operation::Generate, true),
         "countTokens" => (Operation::CountTokens, false),
-        // Go answers any other method with an empty 200.
-        _ => return ().into_response(),
+        _ => {
+            return respond::error_detail(404, &format!("Unsupported method: {method}"), "invalid_request_error");
+        }
     };
     let call = Call {
         portable_output: false,
         entry: Format::Gemini,
         response: Format::Gemini,
         operation,
-        model: parts[0].to_owned(),
+        model: model.to_owned(),
         body,
         stream,
         alt: alt.clone(),

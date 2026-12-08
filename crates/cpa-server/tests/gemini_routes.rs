@@ -414,3 +414,114 @@ async fn deeply_nested_body_skips_prefix_matching() {
     assert!(!sessions[0].starts_with("s-lcp:"), "{sessions:?}");
     assert!(sessions[1].starts_with("s-lcp:v1:"), "{sessions:?}");
 }
+
+#[tokio::test]
+async fn colon_model_ids_route_to_gemini_key() {
+    let seen = Arc::new(Seen::default());
+    let up = serve(axum::Router::new().fallback(upstream).with_state(seen.clone())).await;
+    let config = cpa_server::testing::config(&format!(
+        "access:\n  api-keys: [client-key]\napi-keys:\n  gemini:\n    - base-url: {up}/\n      models:\n        - name: qwen3:32b\n        - name: gemini-2.5-pro:free\n        - name: provider:org/model:latest\n      keys:\n        - api-key: AIza-fake-upstream\n"
+    ));
+    let credentials = cpa_core::config::credentials::from_config(&config);
+    let executors = Executors {
+        claude: ClaudeExecutor::new("http://127.0.0.1:1").unwrap(),
+        codex: Default::default(),
+        devices: Default::default(),
+        openai: Default::default(),
+        google: Default::default(),
+    };
+    let rt = Arc::new(cpa_server::testing::runtime(config, credentials, executors));
+    let url = serve(router(rt)).await;
+
+    let (status, _, text) = post(&url, "/v1beta/models/qwen3:32b:generateContent", HI).await;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(text, ANSWER);
+
+    let (status, content_type, text) = post(
+        &url,
+        "/v1beta/models/gemini-2.5-pro:free:streamGenerateContent?alt=sse",
+        HI,
+    )
+    .await;
+    assert_eq!(status, 200, "{text}");
+    assert!(content_type.starts_with("text/event-stream"), "{content_type}");
+
+    let (status, _, text) = post(&url, "/v1beta/models/provider:org/model:latest:countTokens", HI).await;
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains(r#""totalTokens":7"#), "{text}");
+
+    let recorded: Vec<String> = seen.lock().unwrap().iter().map(|s| s.0.clone()).collect();
+    assert_eq!(
+        recorded,
+        [
+            "/v1beta/models/qwen3:32b:generateContent",
+            "/v1beta/models/gemini-2.5-pro:free:streamGenerateContent?alt=sse",
+            "/v1beta/models/provider:org/model:latest:countTokens",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn unsupported_and_invalid_gemini_actions_return_404_json() {
+    let (url, seen) = proxy().await;
+    let cases = [
+        (
+            "/v1beta/models/qwen3:32b:embedContent",
+            "Unsupported method: embedContent",
+        ),
+        (
+            "/v1beta/models/gemini-2.5-pro:generateContnt",
+            "Unsupported method: generateContnt",
+        ),
+        ("/v1beta/models/qwen3:32b:", "/v1beta/models/qwen3:32b: not found."),
+        ("/v1beta/models/qwen3", "/v1beta/models/qwen3 not found."),
+        (
+            "/v1beta/models/:generateContent",
+            "/v1beta/models/:generateContent not found.",
+        ),
+    ];
+    for (path, want_message) in cases {
+        let (status, _, text) = post(&url, path, HI).await;
+        assert_eq!(status, 404, "{path}: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).expect(path);
+        assert_eq!(body["error"]["type"], "invalid_request_error", "{path}");
+        assert_eq!(body["error"]["message"], want_message, "{path}");
+    }
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn claude_route_prefixes_google_input_token_exceeded_errors() {
+    const GOOGLE_MSG: &str =
+        "The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1050377.";
+    let reply = serde_json::json!({
+        "status": 400,
+        "headers": [["content-type", "application/json"]],
+        "body": format!(r#"{{"error":{{"code":400,"message":"{GOOGLE_MSG}","status":"INVALID_ARGUMENT"}}}}"#),
+    });
+    let up = scripted(&reply).await;
+    let config = cpa_server::testing::config(&format!(
+        "access:\n  api-keys: [client-key]\napi-keys:\n  gemini:\n    - base-url: {up}/\n      models:\n        - name: gemini-2.5-flash\n          alias: flash\n      keys:\n        - api-key: AIza-fake-upstream\n"
+    ));
+    let credentials = cpa_core::config::credentials::from_config(&config);
+    let executors = Executors {
+        claude: ClaudeExecutor::new("http://127.0.0.1:1").unwrap(),
+        codex: Default::default(),
+        devices: Default::default(),
+        openai: Default::default(),
+        google: Default::default(),
+    };
+    let rt = Arc::new(cpa_server::testing::runtime(config, credentials, executors));
+    let url = serve(router(rt)).await;
+    let (status, _, text) = post(
+        &url,
+        "/v1/messages",
+        r#"{"model":"flash","messages":[{"role":"user","content":"hi"}]}"#,
+    )
+    .await;
+    assert_eq!(status, 400, "{text}");
+    let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(body["error"]["message"], format!("prompt is too long: {GOOGLE_MSG}"));
+}
