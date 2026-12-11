@@ -847,18 +847,40 @@ fn rational(raw: &str) -> String {
     format!("{}{trimmed}e{exp}", if negative { "-" } else { "" })
 }
 
-/// `helps.SanitizeCodexInputItemIDs`: type prefixes, the 64-char limit, collision suffixes
-/// and dropping over-long encrypted reasoning items.
+fn is_portable_codex_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn sanitize_input_id_chars(id: &str) -> String {
+    if id.is_empty() || is_portable_codex_id(id) {
+        return id.to_owned();
+    }
+    let mut out = String::with_capacity(id.len());
+    for ch in id.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+/// `helps.SanitizeCodexInputItemIDs`: type prefixes, `[a-zA-Z0-9_-]` character
+/// normalization, the 64-char limit, collision suffixes and dropping over-long
+/// encrypted reasoning items.
 pub(crate) fn sanitize_input_ids(body: String) -> String {
     const LIMIT: usize = 64;
-    const OCCUPIED: u8 = 1;
-    const PRESERVED: u8 = 2;
+    const OCCUPIED: u8 = 1 << 0;
+    const PRESERVED: u8 = 1 << 1;
+    const SEEN: u8 = 1 << 2;
+    const DUPLICATE: u8 = 1 << 3;
     let input = gjson::get(&body, "input");
     if input.kind() != Kind::Array {
         return body;
     }
     let items = input.array();
-    let normalize = |item: &gjson::Value<'_>, id: &str| -> String {
+    let normalize_prefix = |item: &gjson::Value<'_>, id: &str| -> String {
         let prefix = match item.get("type").str() {
             "message" => "msg",
             "reasoning" => "rs",
@@ -871,6 +893,14 @@ pub(crate) fn sanitize_input_ids(body: String) -> String {
             id.to_owned()
         } else {
             format!("{prefix}_{id}")
+        }
+    };
+    let normalize = |item: &gjson::Value<'_>, id: &str| -> String {
+        let normalized = normalize_prefix(item, id);
+        if normalized.chars().count() > LIMIT {
+            normalized
+        } else {
+            sanitize_input_id_chars(&normalized)
         }
     };
     let dropped = |item: &gjson::Value<'_>| {
@@ -888,17 +918,20 @@ pub(crate) fn sanitize_input_ids(body: String) -> String {
         if dropped(item) || id.kind() != Kind::String {
             continue;
         }
-        let normalized = normalize(item, id.str());
+        let original = id.str();
+        let normalized = normalize(item, original);
         let mut state = states.get(&normalized).copied().unwrap_or(0);
-        if normalized == id.str() {
+        if state & SEEN != 0 {
+            state |= DUPLICATE;
+        }
+        state |= SEEN;
+        if normalized == original {
             state |= PRESERVED;
         }
         if normalized.chars().count() <= LIMIT {
             state |= OCCUPIED;
         }
-        if state != 0 {
-            states.insert(normalized, state);
-        }
+        states.insert(normalized, state);
     }
     let hashed = |id: &str, attempt: usize| {
         let mut input = id.to_owned();
@@ -909,10 +942,11 @@ pub(crate) fn sanitize_input_ids(body: String) -> String {
         let digest = Sha256::digest(input.as_bytes());
         let suffix = format!("_{}", cpa_core::hex::encode(&digest[..8]));
         let keep = (LIMIT - suffix.len()).min(id.chars().count());
-        format!("{}{suffix}", id.chars().take(keep).collect::<String>())
+        let prefix: String = id.chars().take(keep).collect();
+        format!("{}{suffix}", sanitize_input_id_chars(&prefix))
     };
     let mut shortened: std::collections::HashMap<String, String> = Default::default();
-    let mut collisions: std::collections::HashMap<String, String> = Default::default();
+    let mut collisions: std::collections::HashMap<(String, String), String> = Default::default();
     let mut rebuilt = Vec::with_capacity(items.len());
     let mut changed = false;
     for item in &items {
@@ -925,24 +959,28 @@ pub(crate) fn sanitize_input_ids(body: String) -> String {
         if id.kind() == Kind::String {
             let original = id.str();
             let mut next = normalize(item, original);
-            if next != original && states.get(&next).is_some_and(|s| s & PRESERVED != 0) {
-                next = match collisions.get(&next) {
-                    Some(c) => c.clone(),
-                    None => {
-                        let mut attempt = 0;
-                        let candidate = loop {
-                            let candidate = hashed(&next, attempt);
-                            if states.get(&candidate).is_some_and(|s| s & OCCUPIED != 0) {
-                                attempt += 1;
-                                continue;
-                            }
-                            break candidate;
-                        };
-                        collisions.insert(next.clone(), candidate.clone());
-                        *states.entry(candidate.clone()).or_default() |= OCCUPIED;
-                        candidate
-                    }
-                };
+            if next != original && states.get(&next).is_some_and(|s| s & (PRESERVED | DUPLICATE) != 0) {
+                let key = (next.clone(), original.to_owned());
+                if let Some(existing) = collisions.get(&key) {
+                    next = existing.clone();
+                } else if states.get(&next).copied().unwrap_or(0) & PRESERVED == 0 {
+                    collisions.insert(key, next.clone());
+                    *states.entry(next.clone()).or_default() |= PRESERVED;
+                } else {
+                    let raw_normalized = normalize_prefix(item, original);
+                    let mut attempt = 0;
+                    let candidate = loop {
+                        let candidate = hashed(&raw_normalized, attempt);
+                        if states.get(&candidate).is_some_and(|s| s & OCCUPIED != 0) {
+                            attempt += 1;
+                            continue;
+                        }
+                        break candidate;
+                    };
+                    collisions.insert(key, candidate.clone());
+                    *states.entry(candidate.clone()).or_default() |= OCCUPIED | PRESERVED;
+                    next = candidate;
+                }
             }
             if next.chars().count() > LIMIT {
                 next = match shortened.get(&next) {
@@ -1518,5 +1556,101 @@ mod tests {
             let cfg = Config::parse(yaml).unwrap();
             assert_eq!(chatgpt_keep_alive(&cfg), want, "{yaml:?}");
         }
+    }
+
+    #[test]
+    fn sanitize_input_ids_boundaries_stay_portable() {
+        let id64 = "a".repeat(64);
+        let id65 = "b".repeat(65);
+        let unicode65 = "界".repeat(65);
+        let body = format!(r#"{{"input":[{{"id":"{id64}"}},{{"id":"{id65}"}},{{"id":"{unicode65}"}}]}}"#);
+        let got = sanitize_input_ids(body);
+        assert_eq!(gjson::get(&got, "input.0.id").str(), id64);
+        for path in ["input.1.id", "input.2.id"] {
+            let actual = gjson::get(&got, path).str().to_owned();
+            assert_eq!(actual.chars().count(), 64, "{path}: {actual:?}");
+            assert!(is_portable_codex_id(&actual), "{path}: {actual:?}");
+        }
+    }
+
+    #[test]
+    fn sanitize_input_ids_normalizes_invalid_chars_without_colliding() {
+        let overlong_plus_slash = format!("msg_{}+/{}", "A".repeat(30), "A".repeat(414));
+        let overlong_slash_plus = format!("msg_{}/+{}", "A".repeat(30), "A".repeat(414));
+        let overlong_unprefixed = format!("{}+/{}", "A".repeat(30), "A".repeat(414));
+        let overlong_tail_plus = format!("msg_{}+{}", "B".repeat(100), "B".repeat(100));
+        let overlong_tail_slash = format!("msg_{}/{}", "B".repeat(100), "B".repeat(100));
+
+        let body = format!(
+            r#"{{"input":[{{"type":"message","role":"assistant","id":"{overlong_plus_slash}","content":[{{"type":"output_text","text":"Hello"}}]}},{{"type":"message","role":"assistant","id":"{overlong_slash_plus}","content":[{{"type":"output_text","text":"World"}}]}},{{"type":"message","role":"assistant","id":"{overlong_unprefixed}","content":[{{"type":"output_text","text":"Unprefixed"}}]}},{{"type":"message","role":"assistant","id":"{overlong_tail_plus}","content":[{{"type":"output_text","text":"Tail plus"}}]}},{{"type":"message","role":"assistant","id":"{overlong_tail_slash}","content":[{{"type":"output_text","text":"Tail slash"}}]}},{{"type":"message","role":"assistant","id":"msg_short+id/with=chars","content":[{{"type":"output_text","text":"Short"}}]}},{{"type":"message","role":"assistant","id":"msg_short_id_with_chars","content":[{{"type":"output_text","text":"Short existing"}}]}},{{"type":"function_call","id":"call:0+1/2","call_id":"call-1","name":"lookup","arguments":"{{}}"}},{{"type":"function_call_output","id":"fco:0+1/2","call_id":"call-1","output":"ok"}}]}}"#
+        );
+
+        let first = sanitize_input_ids(body.clone());
+        let second = sanitize_input_ids(body);
+        let idempotent = sanitize_input_ids(first.clone());
+        assert_eq!(first, second);
+        assert_eq!(first, idempotent);
+
+        let input = gjson::get(&first, "input");
+        let items = input.array();
+        assert_eq!(items.len(), 9);
+        let expected_prefixes = ["msg_", "msg_", "msg_", "msg_", "msg_", "msg_", "msg_", "fc_", "fco_"];
+        let mut seen = std::collections::HashMap::new();
+        for (idx, item) in items.iter().enumerate() {
+            let actual = item.get("id").str().to_owned();
+            assert!(is_portable_codex_id(&actual), "input.{idx}.id = {actual:?}");
+            assert!(actual.chars().count() <= 64, "input.{idx}.id = {actual:?}");
+            assert!(
+                actual.starts_with(expected_prefixes[idx]),
+                "input.{idx}.id = {actual:?}"
+            );
+            if let Some(prev) = seen.insert(actual.clone(), idx) {
+                panic!("input.{idx}.id collided with input.{prev}.id: {actual:?}");
+            }
+        }
+        let short_digest = Sha256::digest(b"msg_short+id/with=chars");
+        assert_eq!(
+            items[5].get("id").str(),
+            format!("msg_short_id_with_chars_{}", cpa_core::hex::encode(&short_digest[..8]))
+        );
+        assert_eq!(items[6].get("id").str(), "msg_short_id_with_chars");
+        assert_eq!(items[7].get("id").str(), "fc_call_0_1_2");
+        assert_eq!(items[8].get("id").str(), "fco_0_1_2");
+
+        // Two distinct unpreserved invalid short IDs normalizing to the same string never collide.
+        let unpreserved = sanitize_input_ids(
+            r#"{"input":[{"type":"message","id":"a+b"},{"type":"message","id":"a/b"},{"type":"message","id":"a+b"},{"type":"message","id":"a/b"}]}"#.into(),
+        );
+        let u0 = gjson::get(&unpreserved, "input.0.id").str().to_owned();
+        let u1 = gjson::get(&unpreserved, "input.1.id").str().to_owned();
+        let u2 = gjson::get(&unpreserved, "input.2.id").str().to_owned();
+        let u3 = gjson::get(&unpreserved, "input.3.id").str().to_owned();
+        assert_eq!(u0, "msg_a_b");
+        assert_eq!(u0, u2);
+        let u1_digest = Sha256::digest(b"msg_a/b");
+        assert_eq!(u1, format!("msg_a_b_{}", cpa_core::hex::encode(&u1_digest[..8])));
+        assert_ne!(u1, u0);
+        assert_eq!(u1, u3);
+        assert!(is_portable_codex_id(&u1));
+        assert_eq!(sanitize_input_ids(unpreserved.clone()), unpreserved);
+
+        // Repeated identical invalid IDs map stably.
+        let repeated = sanitize_input_ids(format!(
+            r#"{{"input":[{{"type":"message","id":"{overlong_plus_slash}"}},{{"type":"message","id":"{overlong_plus_slash}"}},{{"type":"message","id":"msg_short+repeat/id"}},{{"type":"message","id":"msg_short+repeat/id"}}]}}"#
+        ));
+        let r0 = gjson::get(&repeated, "input.0.id").str().to_owned();
+        let r1 = gjson::get(&repeated, "input.1.id").str().to_owned();
+        assert_eq!(r0, r1);
+        assert!(is_portable_codex_id(&r0));
+        assert_eq!(gjson::get(&repeated, "input.2.id").str(), "msg_short_repeat_id");
+        assert_eq!(gjson::get(&repeated, "input.3.id").str(), "msg_short_repeat_id");
+
+        // Valid-ID collision seed matches the existing SHA-256 over "msg_foo".
+        let valid_collision =
+            sanitize_input_ids(r#"{"input":[{"type":"message","id":"msg_foo"},{"type":"message","id":"foo"}]}"#.into());
+        let digest = Sha256::digest(b"msg_foo");
+        let want_hashed = format!("msg_foo_{}", cpa_core::hex::encode(&digest[..8]));
+        assert_eq!(gjson::get(&valid_collision, "input.0.id").str(), "msg_foo");
+        assert_eq!(gjson::get(&valid_collision, "input.1.id").str(), want_hashed);
     }
 }

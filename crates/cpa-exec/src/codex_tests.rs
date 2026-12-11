@@ -1596,3 +1596,49 @@ async fn codex_stream_errors_flush_the_pending_frame() {
     let finish = run(vec![ok(b"e1")], true).await;
     assert_eq!(shown(&finish), ["e1", "held", "ERR 502 Request"]);
 }
+
+#[tokio::test]
+async fn execute_stream_sanitizes_invalid_chars_in_overlong_input_ids() {
+    let overlong_base64_id = format!("msg_{}+/{}", "A".repeat(30), "A".repeat(414));
+    let payload = serde_json::json!({
+        "model": "gpt-5.4",
+        "stream": true,
+        "input": [
+            {"type": "message", "role": "assistant", "id": overlong_base64_id, "content": [{"type": "output_text", "text": "Hello"}]},
+            {"type": "message", "id": "item+74ec/40c8", "role": "user", "content": "continue"}
+        ]
+    });
+    let mock = Mock::start().await;
+    mock.script(
+        "/responses",
+        vec![Reply {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            body: "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}\n\n"
+                .into(),
+        }],
+    );
+    let body = Bytes::from(serde_json::to_vec(&payload).unwrap());
+    let mut req = plain_request(true, None);
+    req.source_format = Format::OpenAIResponse;
+    req.response_format = Format::OpenAIResponse;
+    req.original_body = body.clone();
+    req.body = body;
+    let res = executor()
+        .execute(&oauth_credential(&mock.url), req, &Config::default())
+        .await
+        .unwrap();
+    let ResponseBody::Stream(mut stream) = res.body else {
+        panic!("expected stream");
+    };
+    while stream.next().await.is_some() {}
+
+    let sent = mock.take();
+    assert_eq!(sent.len(), 1);
+    let sent_json: Value = serde_json::from_slice(&sent[0].body).unwrap();
+    let id0 = sent_json["input"][0]["id"].as_str().unwrap();
+    let id1 = sent_json["input"][1]["id"].as_str().unwrap();
+    assert!(id0.len() <= 64 && id0 != overlong_base64_id, "{id0}");
+    assert!(!id0.contains('+') && !id0.contains('/'), "{id0}");
+    assert_eq!(id1, "msg_item_74ec_40c8");
+}
